@@ -100,10 +100,48 @@ export async function syncNodeToSupabase(key, data) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return false;
   const nowIso = new Date().toISOString();
 
-  // Guard 'orders' from accidental truncation by uninitialized empty arrays
-  if (key === 'orders' && (!Array.isArray(data) || data.length === 0)) {
-    console.warn('[Supabase Sync] Refusing to overwrite orders with empty or non-array payload');
-    return false;
+  // Guard 'orders' from accidental truncation or dropping older orders
+  if (key === 'orders') {
+    if (!Array.isArray(data) || data.length === 0) {
+      console.warn('[Supabase Sync] Refusing to overwrite orders with empty or non-array payload');
+      return false;
+    }
+
+    try {
+      // Fetch latest remote orders to guarantee ZERO data loss:
+      // Never allow a smaller local slice (e.g. from localStorage) to drop existing remote orders
+      const remoteOrders = await directRestFetch('orders');
+      if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+        const orderMap = new Map();
+        // 1. Keep ALL remote orders first so no past order is ever removed
+        for (const ro of remoteOrders) {
+          if (ro && ro.id) orderMap.set(String(ro.id), ro);
+        }
+        // 2. Merge incoming updates
+        for (const item of data) {
+          if (item && item.id) {
+            const existing = orderMap.get(String(item.id));
+            if (!existing) {
+              orderMap.set(String(item.id), item);
+            } else {
+              const exRank = getOrderRank(existing);
+              const inRank = getOrderRank(item);
+              const exTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
+              const inTime = new Date(item.updated_at || item.created_at || 0).getTime();
+              // Status rank preservation
+              if (inRank >= exRank || inTime >= exTime) {
+                orderMap.set(String(item.id), { ...existing, ...item });
+              }
+            }
+          }
+        }
+        data = Array.from(orderMap.values()).sort(
+          (a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0)
+        );
+      }
+    } catch (err) {
+      console.warn('[Supabase Sync] Order merge protection error:', err);
+    }
   }
 
   try {

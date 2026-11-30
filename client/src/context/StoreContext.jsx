@@ -462,12 +462,21 @@ export const getOrderStatusRank = (orderOrStatus) => {
   return 0;
 };
 
-// Universal Order Search Matcher (supports tokenized, substring, prefix, and typo-tolerant phonetic matching)
+// Universal Order Search Matcher (supports tokenized, substring, prefix, numeric ID, and typo-tolerant phonetic matching)
 export const matchesOrderSearch = (order, query) => {
   if (!query || !query.trim()) return true;
   if (!order) return false;
 
   const rawQuery = query.trim().toLowerCase();
+
+  // Fast numeric ID match (e.g. searching "1204" or "#1204" immediately matches "GK-1204")
+  const orderIdStr = String(order.id || '').toLowerCase();
+  const orderIdNumeric = orderIdStr.replace(/[^0-9]/g, '');
+  const queryNumeric = rawQuery.replace(/[^0-9]/g, '');
+  if (queryNumeric && orderIdNumeric && (orderIdNumeric === queryNumeric || orderIdNumeric.endsWith(queryNumeric))) {
+    return true;
+  }
+
   const tokens = rawQuery.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return true;
 
@@ -523,6 +532,17 @@ export const matchesOrderSearch = (order, query) => {
 
     return false;
   });
+};
+
+// Safe order storage helper: attempts to save all orders locally without exceeding localStorage quota
+export const saveOrdersSafely = (ordersList) => {
+  if (!Array.isArray(ordersList)) return;
+  for (const limit of [ordersList.length, 1000, 500, 300, 200, 100]) {
+    try {
+      localStorage.setItem('gk_orders', JSON.stringify(ordersList.slice(0, limit)));
+      break;
+    } catch {}
+  }
 };
 
 function normalizeFirebaseList(data) {
@@ -1414,9 +1434,7 @@ export function StoreProvider({ children }) {
         }
       }
       ordersRef.current = nextList;
-      try {
-        localStorage.setItem('gk_orders', JSON.stringify(nextList.slice(0, 100)));
-      } catch {}
+      saveOrdersSafely(nextList);
       return nextList;
     });
   };
@@ -1520,10 +1538,7 @@ export function StoreProvider({ children }) {
 
     ordersRef.current = mergedOrders;
     setOrders(mergedOrders);
-    try {
-      // Store top 100 in localStorage to prevent QuotaExceededError while keeping full 500+ orders in memory
-      localStorage.setItem('gk_orders', JSON.stringify(mergedOrders.slice(0, 100)));
-    } catch {}
+    saveOrdersSafely(mergedOrders);
 
     // Background poll is strictly read-only and never overwrites remote database
     // All remote writes are strictly reserved for explicit user actions (place, edit, status update)
@@ -1819,8 +1834,24 @@ export function StoreProvider({ children }) {
       if (e.key === 'gk_orders' && e.newValue) {
         try {
           const parsed = JSON.parse(e.newValue);
-          if (Array.isArray(parsed)) {
-            setOrders(parsed);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setOrders(prev => {
+              const current = Array.isArray(prev) ? prev : [];
+              if (current.length === 0) return parsed;
+              // CRITICAL SAFEGUARD: Never truncate an existing larger orders list with a smaller cross-tab slice!
+              const map = new Map(current.map(o => [String(o.id), o]));
+              for (const po of parsed) {
+                if (po && po.id) {
+                  const ex = map.get(String(po.id));
+                  map.set(String(po.id), ex ? { ...ex, ...po } : po);
+                }
+              }
+              const merged = Array.from(map.values()).sort(
+                (a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0)
+              );
+              ordersRef.current = merged;
+              return merged;
+            });
           }
         } catch {}
       }
@@ -2505,7 +2536,7 @@ export function StoreProvider({ children }) {
 
     const nextOrders = orders.map(o => o.id === orderId ? updatedOrder : o);
     setOrders(nextOrders);
-    try { localStorage.setItem('gk_orders', JSON.stringify(nextOrders.slice(0, 100))); } catch {}
+    saveOrdersSafely(nextOrders);
     updateNodeItemInSupabase('orders', orderId, { scratch_card: updatedCard }).catch(() => {});
 
     return updatedCard;
@@ -2558,7 +2589,7 @@ export function StoreProvider({ children }) {
 
       const updatedOrders = orders.map(o => o.id === targetOrder.id ? { ...o, scratch_card: cancelledCard } : o);
       setOrders(updatedOrders);
-      try { localStorage.setItem('gk_orders', JSON.stringify(updatedOrders.slice(0, 100))); } catch {}
+      saveOrdersSafely(updatedOrders);
       updateNodeItemInSupabase('orders', targetOrder.id, { scratch_card: cancelledCard }).catch(() => {});
     }
 

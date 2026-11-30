@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useStore, syncToFirebase, DEFAULT_MILESTONE_GIFTS, DEFAULT_OFFERS, deductOrderStockFromProducts, restoreOrderStockToProducts, isOrderDelivered, isOrderCancelled, isOrderToday, getOrderStatusRank, normalizeOrderStatus, matchesOrderSearch } from '../context/StoreContext.jsx';
+import { useStore, syncToFirebase, DEFAULT_MILESTONE_GIFTS, DEFAULT_OFFERS, deductOrderStockFromProducts, restoreOrderStockToProducts, isOrderDelivered, isOrderCancelled, isOrderToday, getOrderStatusRank, normalizeOrderStatus, matchesOrderSearch, saveOrdersSafely } from '../context/StoreContext.jsx';
 import { fetchNodeFromSupabase, syncNodeToSupabase, broadcastStoreEvent } from '../supabase.js';
 import { playChime } from '../utils/sound.js';
 import {
@@ -246,6 +246,52 @@ export default function AdminPanel() {
   const [isManualOrderModalOpen, setIsManualOrderModalOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [orderSearchQuery, setOrderSearchQuery] = useState('');
+  const [isSearchingRemoteOrders, setIsSearchingRemoteOrders] = useState(false);
+
+  // If admin searches for an order (e.g. #1204 or customer name) not in the current active slice,
+  // query Supabase database directly and merge so older orders display immediately without delay
+  useEffect(() => {
+    const q = (orderSearchQuery || '').trim();
+    if (!q || q.length < 2) return;
+
+    const hasLocalMatch = (orders || []).some(o => matchesOrderSearch(o, q));
+    if (hasLocalMatch) return;
+
+    let isMounted = true;
+    const timer = setTimeout(async () => {
+      try {
+        setIsSearchingRemoteOrders(true);
+        const remoteOrders = await fetchNodeFromSupabase('orders');
+        if (!isMounted) return;
+        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+          setOrders(prev => {
+            const current = Array.isArray(prev) ? prev : [];
+            const map = new Map(remoteOrders.map(o => [String(o.id), o]));
+            for (const co of current) {
+              if (co && co.id) {
+                const ex = map.get(String(co.id));
+                map.set(String(co.id), ex ? { ...ex, ...co } : co);
+              }
+            }
+            const merged = Array.from(map.values()).sort(
+              (a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0)
+            );
+            saveOrdersSafely(merged);
+            return merged;
+          });
+        }
+      } catch (err) {
+        console.warn('[AdminPanel] Remote order search fetch error:', err);
+      } finally {
+        if (isMounted) setIsSearchingRemoteOrders(false);
+      }
+    }, 350);
+
+    return () => {
+      isMounted = false;
+      clearTimeout(timer);
+    };
+  }, [orderSearchQuery, orders]);
   const [productSearch, setProductSearch] = useState('');
   const [copiedDispatchId, setCopiedDispatchId] = useState(null);
   const [selectedRiderForAdmin, setSelectedRiderForAdmin] = useState(null);
@@ -2304,7 +2350,7 @@ Thank you for shopping with ${storeName}! 🙏`;
       window.__gkRecentlyUpdatedOrders.set(orderId, { order: targetUpdated, time: Date.now() });
     }
     setOrders(updatedList);
-    try { localStorage.setItem('gk_orders', JSON.stringify(updatedList.slice(0, 100))); } catch {}
+    saveOrdersSafely(updatedList);
 
     // If order status changes to Cancelled or Rejected, restore product stock (+), auto-remove cashback, refund wallet and adjust customer profile stamps
     const wasCancelled = oldStatus === 'Cancelled' || oldStatus === 'Rejected';
@@ -2489,7 +2535,7 @@ Thank you for shopping with ${storeName}! 🙏`;
     window.__gkLastOrderWrite = Date.now();
     let updatedList = applyRemarkUpdate(orders);
     setOrders(updatedList);
-    try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+    saveOrdersSafely(updatedList);
 
     setRemarkSavedId(orderId);
     setTimeout(() => setRemarkSavedId(null), 2500);
@@ -2515,7 +2561,7 @@ Thank you for shopping with ${storeName}! 🙏`;
         updatedList = applyRemarkUpdate(Array.from(combinedMap.values()));
         updatedList.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
         setOrders(updatedList);
-        try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+        saveOrdersSafely(updatedList);
       }
     } catch {}
 
@@ -2629,7 +2675,7 @@ Thank you for shopping with ${storeName}! 🙏`;
     window.__gkLastOrderWrite = Date.now();
     let updatedList = applyOrderVendorUpdate(orders);
     setOrders(updatedList);
-    try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+    saveOrdersSafely(updatedList);
 
     // Optionally post entry to Vendor Ledger if checked
     if (orderSyncToLedger && finalVendorId && Number(orderWholesaleCost) > 0) {
@@ -2685,7 +2731,7 @@ Thank you for shopping with ${storeName}! 🙏`;
         updatedList = applyOrderVendorUpdate(Array.from(combinedMap.values()));
         updatedList.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
         setOrders(updatedList);
-        try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+        saveOrdersSafely(updatedList);
       }
     } catch {}
 
@@ -2721,7 +2767,7 @@ Thank you for shopping with ${storeName}! 🙏`;
     window.__gkLastOrderWrite = Date.now();
     let updatedList = applyQuickVendor(orders);
     setOrders(updatedList);
-    try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+    saveOrdersSafely(updatedList);
 
     if (addAuditLog) {
       addAuditLog({
@@ -2812,7 +2858,7 @@ Thank you for shopping with ${storeName}! 🙏`;
     window.__gkLastOrderWrite = Date.now();
     let updatedList = applyItemVendorUpdate(orders);
     setOrders(updatedList);
-    try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+    saveOrdersSafely(updatedList);
 
     // Post to Vendor Ledger if checked
     if (itemVendorSyncToLedger && finalVendorId && Number(itemWholesaleCost) > 0) {
@@ -2867,7 +2913,7 @@ Thank you for shopping with ${storeName}! 🙏`;
         updatedList = applyItemVendorUpdate(Array.from(combinedMap.values()));
         updatedList.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
         setOrders(updatedList);
-        try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+        saveOrdersSafely(updatedList);
       }
     } catch {}
 
@@ -3086,7 +3132,7 @@ Thank you for shopping with ${storeName}! 🙏`;
     window.__gkLastOrderWrite = Date.now();
     let updatedList = applyOrderFullUpdate(orders);
     setOrders(updatedList);
-    try { localStorage.setItem('gk_orders', JSON.stringify(updatedList)); } catch {}
+    saveOrdersSafely(updatedList);
 
     // Stock adjustment for edited order items
     const originalOrder = orders.find(o => o.id === orderId);
@@ -6017,7 +6063,11 @@ Thank you for shopping with ${storeName}! 🙏`;
                     placeholder="Search ID, phone, customer..."
                     className="w-full pl-8 pr-7 py-1.5 text-xs bg-gray-50 hover:bg-white focus:bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 transition-all font-medium"
                   />
-                  {orderSearchQuery && (
+                  {isSearchingRemoteOrders ? (
+                    <div className="absolute right-2.5 top-1/2 -translate-y-1/2">
+                      <div className="w-3.5 h-3.5 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
+                    </div>
+                  ) : orderSearchQuery ? (
                     <button
                       type="button"
                       onClick={() => setOrderSearchQuery('')}
@@ -6025,7 +6075,7 @@ Thank you for shopping with ${storeName}! 🙏`;
                     >
                       ✕
                     </button>
-                  )}
+                  ) : null}
                 </div>
 
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
@@ -6146,10 +6196,28 @@ Thank you for shopping with ${storeName}! 🙏`;
 
             <div className="space-y-3">
               {filteredOrders.length === 0 ? (
-                <div className="bg-white p-12 text-center rounded-2xl border border-gray-200 text-gray-400">
-                  <Package className="w-12 h-12 mx-auto mb-2 text-gray-300" />
-                  <p className="font-bold">No orders found for this filter</p>
-                </div>
+                isSearchingRemoteOrders ? (
+                  <div className="bg-white p-12 text-center rounded-2xl border border-gray-200 text-gray-500">
+                    <div className="animate-spin w-8 h-8 border-4 border-emerald-500 border-t-transparent rounded-full mx-auto mb-2" />
+                    <p className="font-bold text-sm">Searching order archives in database...</p>
+                  </div>
+                ) : (
+                  <div className="bg-white p-12 text-center rounded-2xl border border-gray-200 text-gray-400">
+                    <Package className="w-12 h-12 mx-auto mb-2 text-gray-300" />
+                    <p className="font-bold">
+                      {orderSearchQuery ? `No orders found matching "${orderSearchQuery}"` : 'No orders found for this filter'}
+                    </p>
+                    {orderSearchQuery ? (
+                      <p className="text-xs text-gray-500 mt-1 max-w-md mx-auto">
+                        Search by numeric ID (e.g. 1204), prefixed ID (e.g. GK-1204), customer name, or 10-digit mobile number.
+                      </p>
+                    ) : statusFilter === 'today' ? (
+                      <p className="text-xs text-gray-500 mt-1">
+                        No new orders placed today yet. To view previous orders, switch to the <strong className="text-gray-700">All Orders</strong> tab.
+                      </p>
+                    ) : null}
+                  </div>
+                )
               ) : (
                 filteredOrders.map(order => {
                   const assignedRider = staff.find(s => s.id === order.assigned_staff_id);
