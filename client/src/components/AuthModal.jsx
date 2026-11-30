@@ -58,20 +58,21 @@ export default function AuthModal() {
     setEditEmail(customerUser?.email || '');
   }, [customerUser?.name, customerUser?.email]);
 
-  // Filter orders belonging to this customer phone or last placed order ID, sorted newest-first
-  const lastPhone = typeof window !== 'undefined' ? (localStorage.getItem('gk_last_customer_phone') || '') : '';
-  const lastOrderId = typeof window !== 'undefined' ? localStorage.getItem('gk_last_customer_order_id') : null;
+  // Filter orders strictly belonging to THIS logged-in customer phone (NEVER show another customer's orders)
+  const cleanUserPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
   const customerOrders = React.useMemo(() => {
+    if (!customerUser?.isLoggedIn || !cleanUserPhone || cleanUserPhone.length !== 10) {
+      return [];
+    }
+
     return (orders || [])
       .filter(o => {
         if (!o) return false;
-        if (lastOrderId && o.id === lastOrderId) return true;
         const orderPhone = String(o.customer_phone || o.address?.phone || '').replace(/\D/g, '').slice(-10);
-        const userPhone = String(customerUser?.phone || lastPhone || '').replace(/\D/g, '').slice(-10);
-        return orderPhone && userPhone && orderPhone === userPhone;
+        return orderPhone === cleanUserPhone;
       })
       .sort((a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0));
-  }, [orders, lastOrderId, customerUser?.phone, lastPhone]);
+  }, [orders, customerUser?.isLoggedIn, cleanUserPhone]);
 
   if (!isAuthModalOpen) return null;
 
@@ -102,14 +103,27 @@ export default function AuthModal() {
   };
 
   const handleLogout = () => {
-    setCustomerUser(prev => ({
-      ...prev,
+    setCustomerUser({
       isLoggedIn: false,
-      uid: null
-    }));
+      uid: null,
+      name: '',
+      email: '',
+      phone: '',
+      addresses: [],
+      stamps: 0,
+      surpriseGifts: 0,
+      wallet_balance: 0
+    });
     clearCart();
+    if (setActiveTrackingOrderId) {
+      setActiveTrackingOrderId(null);
+    }
     try {
+      localStorage.removeItem('gk_customer_user');
       localStorage.removeItem('gk_customer_cart');
+      localStorage.removeItem('gk_last_customer_phone');
+      localStorage.removeItem('gk_last_customer_order_id');
+      localStorage.removeItem('gk_applied_coupon');
     } catch {}
     setIsAuthModalOpen(false);
   };
@@ -383,9 +397,11 @@ export default function AuthModal() {
 
                     {/* Customer 1% Cashback Scratch Cards */}
                     {(() => {
-                      const userOrdersWithScratchCard = orders.filter(o => {
-                        const oPhone = String(o.customer_phone || '').replace(/\D/g, '').slice(-10);
-                        return oPhone === cleanPhone && o.scratch_card;
+                      if (!cleanPhone || cleanPhone.length !== 10) return null;
+                      const userOrdersWithScratchCard = (orders || []).filter(o => {
+                        if (!o || !o.scratch_card) return false;
+                        const oPhone = String(o.customer_phone || o.address?.phone || '').replace(/\D/g, '').slice(-10);
+                        return oPhone === cleanPhone;
                       });
                       if (userOrdersWithScratchCard.length === 0) return null;
 

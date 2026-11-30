@@ -534,9 +534,61 @@ export const matchesOrderSearch = (order, query) => {
   });
 };
 
-// Safe order storage helper: attempts to save all orders locally without exceeding localStorage quota
+// Lightweight IndexedDB helper: stores full unlimited datasets (orders, archives) without 5MB quota errors
+const IDB_STORE_NAME = 'gk_cache_v1';
+function openOrdersIDB() {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || typeof indexedDB === 'undefined') return resolve(null);
+    try {
+      const req = indexedDB.open('gk_orders_db', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+          db.createObjectStore(IDB_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function idbGetOrders() {
+  try {
+    const db = await openOrdersIDB();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
+      const store = tx.objectStore(IDB_STORE_NAME);
+      const req = store.get('orders');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function idbSetOrders(ordersList) {
+  if (!Array.isArray(ordersList)) return;
+  try {
+    const db = await openOrdersIDB();
+    if (!db) return;
+    const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(IDB_STORE_NAME);
+    store.put(ordersList, 'orders');
+  } catch {}
+}
+
+// Safe order storage helper: persists full list to IndexedDB and as many as fit in localStorage
 export const saveOrdersSafely = (ordersList) => {
   if (!Array.isArray(ordersList)) return;
+  // 1. Asynchronously store the entire orders array in IndexedDB with zero quota truncation
+  idbSetOrders(ordersList).catch(() => {});
+
+  // 2. Best-effort localStorage cache for immediate sync
   for (const limit of [ordersList.length, 1000, 500, 300, 200, 100]) {
     try {
       localStorage.setItem('gk_orders', JSON.stringify(ordersList.slice(0, limit)));
@@ -876,6 +928,30 @@ export function StoreProvider({ children }) {
   useEffect(() => {
     ordersRef.current = orders;
   }, [orders]);
+
+  // On startup: instantly hydrate complete orders from IndexedDB (restores all 647+ orders without waiting for network)
+  useEffect(() => {
+    idbGetOrders().then(cached => {
+      if (Array.isArray(cached) && cached.length > 0) {
+        setOrders(prev => {
+          const current = Array.isArray(prev) ? prev : [];
+          if (cached.length <= current.length) return prev;
+          const map = new Map(cached.map(o => [String(o.id), o]));
+          for (const co of current) {
+            if (co && co.id) {
+              const ex = map.get(String(co.id));
+              map.set(String(co.id), ex ? { ...ex, ...co } : co);
+            }
+          }
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0)
+          );
+          ordersRef.current = merged;
+          return merged;
+        });
+      }
+    }).catch(() => {});
+  }, []);
 
   const [staff, setStaff] = useState(() => {
     try {
@@ -2761,16 +2837,24 @@ export function StoreProvider({ children }) {
 
   // Compute live customer stamp progress from valid (non-cancelled) qualifying orders (>= Rs 250)
   const customerStampStatus = React.useMemo(() => {
-    const savedPhone = typeof window !== 'undefined' ? (localStorage.getItem('gk_last_customer_phone') || '') : '';
-    const lastOrderId = typeof window !== 'undefined' ? localStorage.getItem('gk_last_customer_order_id') : null;
-    const cleanPhone = (customerUser?.phone || savedPhone || '').replace(/\D/g, '').slice(-10);
+    const cleanPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
 
-    // Find all orders associated with this customer
+    if (!customerUser?.isLoggedIn || !cleanPhone || cleanPhone.length !== 10) {
+      return {
+        totalStampsEarned: 0,
+        activeStamps: 0,
+        surpriseGifts: 0,
+        stampsRemaining: 10,
+        cartEarnsStamp: grandTotal >= 250,
+        cartShortfallForStamp: Math.max(0, 250 - grandTotal)
+      };
+    }
+
+    // Find all orders strictly belonging to this logged in customer
     const customerOrders = (orders || []).filter(o => {
       if (!o) return false;
-      if (lastOrderId && o.id === lastOrderId) return true;
-      const oPhone = (o.customer_phone || o.address?.phone || '').replace(/\D/g, '').slice(-10);
-      return cleanPhone && oPhone && cleanPhone === oPhone;
+      const oPhone = String(o.customer_phone || o.address?.phone || '').replace(/\D/g, '').slice(-10);
+      return oPhone === cleanPhone;
     });
 
     // Valid qualifying orders must NOT be Cancelled or Rejected
@@ -2803,9 +2887,8 @@ export function StoreProvider({ children }) {
 
   // Auto-sync customerUser.stamps when orders change (e.g. order cancelled or deleted)
   useEffect(() => {
-    const savedPhone = typeof window !== 'undefined' ? (localStorage.getItem('gk_last_customer_phone') || '') : '';
-    const cleanPhone = (customerUser?.phone || savedPhone || '').replace(/\D/g, '').slice(-10);
-    if (!cleanPhone) return;
+    const cleanPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
+    if (!customerUser?.isLoggedIn || !cleanPhone || cleanPhone.length !== 10) return;
 
     const customerOrders = (orders || []).filter(o => {
       if (!o) return false;

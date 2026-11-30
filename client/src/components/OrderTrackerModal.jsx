@@ -19,10 +19,18 @@ import {
 import ScratchCard from './ScratchCard.jsx';
 
 export default function OrderTrackerModal({ orderId, onClose, onOpenInvoice }) {
-  const { orders, staff, addToCart, setIsCartOpen, claimOrderScratchCard } = useStore();
+  const { orders, staff, addToCart, setIsCartOpen, claimOrderScratchCard, customerUser } = useStore();
 
   const order = orders.find(o => o.id === orderId);
   if (!order) return null;
+
+  // Security & Privacy Guard: Customer can ONLY track their own orders (unless admin/staff)
+  const isStaffOrAdmin = typeof window !== 'undefined' && Boolean(localStorage.getItem('gk_admin_auth') || sessionStorage.getItem('gk_admin_auth'));
+  const userPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
+  const orderPhone = String(order.customer_phone || order.address?.phone || '').replace(/\D/g, '').slice(-10);
+  if (!isStaffOrAdmin && customerUser?.isLoggedIn && userPhone && orderPhone && userPhone !== orderPhone) {
+    return null;
+  }
 
   const assignedStaff = staff.find(s => s.id === order.assigned_staff_id);
 

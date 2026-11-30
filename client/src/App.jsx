@@ -113,43 +113,39 @@ export default function App() {
     } catch {}
   };
 
-  // Only match orders strictly belonging to THIS customer / device (never show global orders to visitors)
-  const customerPhoneClean = (
-    customerUser?.phone ||
-    (typeof window !== 'undefined' ? localStorage.getItem('gk_last_customer_phone') : '') ||
-    ''
-  ).replace(/\D/g, '').slice(-10);
-
-  const lastPlacedOrderId = typeof window !== 'undefined' ? localStorage.getItem('gk_last_customer_order_id') : null;
+  // Only match orders strictly belonging to THIS logged-in customer (never show other customer orders)
+  const currentCustomerPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
 
   const latestCustomerOrder = React.useMemo(() => {
     if (!Array.isArray(orders) || orders.length === 0) return null;
 
+    // Privacy & Security Safeguard: ONLY display an active order banner if the customer is logged in
+    // and has a valid 10-digit mobile number matching the order
+    if (!customerUser?.isLoggedIn || !currentCustomerPhone || currentCustomerPhone.length !== 10) {
+      return null;
+    }
+
     if (activeTrackingOrderId) {
-      const tracked = orders.find(o => o?.id === activeTrackingOrderId);
+      const tracked = orders.find(o => {
+        if (!o || o.id !== activeTrackingOrderId) return false;
+        const oPhone = String(o.customer_phone || o.address?.phone || '').replace(/\D/g, '').slice(-10);
+        return oPhone === currentCustomerPhone;
+      });
       if (tracked) return tracked;
     }
 
-    let candidate = null;
-    if (lastPlacedOrderId) {
-      candidate = orders.find(o => o?.id === lastPlacedOrderId) || null;
-    }
+    // Find the latest order placed by THIS customer within the last 24 hours
+    const myOrders = orders
+      .filter(o => {
+        if (!o) return false;
+        const oPhone = String(o.customer_phone || o.address?.phone || '').replace(/\D/g, '').slice(-10);
+        if (oPhone !== currentCustomerPhone) return false;
+        const ageHours = (Date.now() - new Date(o.created_at || 0).getTime()) / (1000 * 60 * 60);
+        return ageHours <= 24;
+      })
+      .sort((a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0));
 
-    const effectivePhone = customerPhoneClean || (typeof window !== 'undefined' ? (localStorage.getItem('gk_last_customer_phone') || '').replace(/\D/g, '').slice(-10) : '');
-
-    if (!candidate && effectivePhone) {
-      const byPhone = orders
-        .filter(o => {
-          const oPhone = (o?.customer_phone || o?.address?.phone || '').replace(/\D/g, '').slice(-10);
-          if (!oPhone || oPhone !== effectivePhone) return false;
-          const ageHours = (Date.now() - new Date(o.created_at || 0).getTime()) / (1000 * 60 * 60);
-          return ageHours <= 24;
-        })
-        .sort((a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0));
-
-      if (byPhone.length > 0) candidate = byPhone[0];
-    }
-
+    const candidate = myOrders[0] || null;
     if (!candidate) return null;
 
     // Do not show old Cancelled/Rejected orders on homepage load unless cancelled within the last 10 mins
@@ -171,7 +167,7 @@ export default function App() {
     }
 
     return candidate;
-  }, [orders, customerUser?.isLoggedIn, customerPhoneClean, activeTrackingOrderId, lastPlacedOrderId]);
+  }, [orders, customerUser?.isLoggedIn, currentCustomerPhone, activeTrackingOrderId]);
 
   const showLiveOrderBanner =
     latestCustomerOrder &&

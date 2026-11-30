@@ -6194,6 +6194,49 @@ Thank you for shopping with ${storeName}! 🙏`;
               </div>
             )}
 
+            {/* Today's Orders Context Ribbon */}
+            {statusFilter === 'today' && !orderSearchQuery && (
+              <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-emerald-950 animate-fadeIn">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xl">📅</span>
+                  <div>
+                    <span className="font-extrabold text-sm text-emerald-900 block">
+                      Showing Today's Orders ({orders.filter(isOrderToday).length})
+                    </span>
+                    <span className="text-emerald-800 text-xs">
+                      Older historical orders (including <strong>#GK-1204</strong>) are under <strong>All Orders</strong> or can be searched directly using the search box above.
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('all')}
+                  className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl font-bold text-xs shrink-0 cursor-pointer shadow-xs transition-all hover:scale-105 active:scale-95"
+                >
+                  View All Orders ({orders.length})
+                </button>
+              </div>
+            )}
+
+            {/* Active Search Result Badge */}
+            {orderSearchQuery && (
+              <div className="bg-slate-900 text-white rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs shadow-md animate-fadeIn">
+                <div className="flex items-center gap-2">
+                  <Search className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Search results for <strong className="text-emerald-300">"{orderSearchQuery}"</strong>: Found <strong>{filteredOrders.length}</strong> matching orders across entire database archive
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOrderSearchQuery('')}
+                  className="px-2.5 py-1 bg-white/20 hover:bg-white/30 text-white font-bold rounded-lg text-[11px] cursor-pointer"
+                >
+                  Clear Search ✕
+                </button>
+              </div>
+            )}
+
             <div className="space-y-3">
               {filteredOrders.length === 0 ? (
                 isSearchingRemoteOrders ? (
