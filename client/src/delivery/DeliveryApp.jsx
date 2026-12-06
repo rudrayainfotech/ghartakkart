@@ -13,7 +13,7 @@ import {
   syncPartnerLocationToFirebase 
 } from './storage.js';
 import { fetchNodeFromSupabase, updateNodeItemInSupabase, syncNodeToSupabase, broadcastStoreEvent } from '../supabase.js';
-import { restoreOrderStockToProducts } from '../context/StoreContext.jsx';
+import { restoreOrderStockToProducts, generateUniqueOrderId } from '../context/StoreContext.jsx';
 import { playAcceptChime, playDeliveredChime } from './audio.js';
 
 import { OrderAcceptModal } from './components/OrderAcceptModal.jsx';
@@ -516,7 +516,7 @@ export default function DeliveryApp() {
   // Simulation Tool: Generate Test Order
   const handleSimulateNewOrder = () => {
     const demoOrder = {
-      id: `GK-${Math.floor(1000 + Math.random() * 9000)}`,
+      id: generateUniqueOrderId(orders, 'GK-'),
       customer_name: 'Rahul Sharma (Khair Somna Rd)',
       customer_phone: '9536432003',
       delivery_otp: '7842',

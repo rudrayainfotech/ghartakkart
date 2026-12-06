@@ -96,6 +96,72 @@ export function getOrderRank(orderOrStatus) {
   return 0;
 }
 
+// Detect when two distinct orders (created > 10 mins apart) accidentally collided on the same ID
+export function isDifferentOrderCollision(existing, incoming) {
+  if (!existing || !incoming) return false;
+  const exCreated = new Date(existing.created_at || 0).getTime();
+  const inCreated = new Date(incoming.created_at || 0).getTime();
+  if (exCreated > 0 && inCreated > 0 && Math.abs(inCreated - exCreated) > 10 * 60 * 1000) {
+    return true;
+  }
+  return false;
+}
+
+function mergeOrdersSafelyWithRemote(remoteOrders, incomingOrders, nowIso) {
+  const orderMap = new Map();
+  // 1. Keep ALL remote orders first so no past order is ever removed
+  for (const ro of remoteOrders) {
+    if (ro && ro.id) orderMap.set(String(ro.id), ro);
+  }
+  // 2. Merge incoming updates
+  for (const item of incomingOrders) {
+    if (!item || !item.id) continue;
+    const itemId = String(item.id);
+    const existing = orderMap.get(itemId);
+    if (!existing) {
+      orderMap.set(itemId, item);
+    } else if (isDifferentOrderCollision(existing, item)) {
+      // ID Collision between two completely different orders: preserve BOTH by archiving the older one!
+      const exCreated = new Date(existing.created_at || 0).getTime();
+      const inCreated = new Date(item.created_at || 0).getTime();
+      if (inCreated > exCreated) {
+        const archiveId = `${existing.id}-H${Math.floor(exCreated / 1000)}`;
+        if (!orderMap.has(archiveId)) {
+          orderMap.set(archiveId, { ...existing, id: archiveId, original_collided_id: existing.id });
+        }
+        const cleanStatus = item.order_status || item.status || 'Placed';
+        orderMap.set(itemId, {
+          ...item,
+          order_status: cleanStatus,
+          status: cleanStatus,
+          updated_at: item.updated_at || item.created_at || nowIso
+        });
+      } else {
+        const archiveId = `${item.id}-H${Math.floor(inCreated / 1000)}`;
+        if (!orderMap.has(archiveId)) {
+          orderMap.set(archiveId, { ...item, id: archiveId, original_collided_id: item.id });
+        }
+      }
+    } else {
+      const exRank = getOrderRank(existing);
+      const inRank = getOrderRank(item);
+      const exTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
+      const inTime = new Date(item.updated_at || item.created_at || 0).getTime();
+      // Status rank preservation for the same order
+      if (inRank > exRank || (inRank === exRank && inTime >= exTime)) {
+        const merged = { ...existing, ...item };
+        if (item.order_status && !item.status) {
+          merged.status = item.order_status;
+        }
+        orderMap.set(itemId, merged);
+      }
+    }
+  }
+  return Array.from(orderMap.values()).sort(
+    (a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0)
+  );
+}
+
 export async function syncNodeToSupabase(key, data) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return false;
   const nowIso = new Date().toISOString();
@@ -110,34 +176,16 @@ export async function syncNodeToSupabase(key, data) {
     try {
       // Fetch latest remote orders to guarantee ZERO data loss:
       // Never allow a smaller local slice (e.g. from localStorage) to drop existing remote orders
-      const remoteOrders = await directRestFetch('orders');
+      let remoteOrders = await directRestFetch('orders');
+      if (remoteOrders === null) {
+        remoteOrders = await directRestFetch('orders');
+      }
+      if (remoteOrders === null && data.length < 100) {
+        console.warn('[Supabase Sync] Aborting orders overwrite because remote orders fetch failed and payload is small');
+        return false;
+      }
       if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
-        const orderMap = new Map();
-        // 1. Keep ALL remote orders first so no past order is ever removed
-        for (const ro of remoteOrders) {
-          if (ro && ro.id) orderMap.set(String(ro.id), ro);
-        }
-        // 2. Merge incoming updates
-        for (const item of data) {
-          if (item && item.id) {
-            const existing = orderMap.get(String(item.id));
-            if (!existing) {
-              orderMap.set(String(item.id), item);
-            } else {
-              const exRank = getOrderRank(existing);
-              const inRank = getOrderRank(item);
-              const exTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
-              const inTime = new Date(item.updated_at || item.created_at || 0).getTime();
-              // Status rank preservation
-              if (inRank >= exRank || inTime >= exTime) {
-                orderMap.set(String(item.id), { ...existing, ...item });
-              }
-            }
-          }
-        }
-        data = Array.from(orderMap.values()).sort(
-          (a, b) => new Date(b.created_at || b.updated_at || 0) - new Date(a.created_at || a.updated_at || 0)
-        );
+        data = mergeOrdersSafelyWithRemote(remoteOrders, data, nowIso);
       }
     } catch (err) {
       console.warn('[Supabase Sync] Order merge protection error:', err);
@@ -290,6 +338,69 @@ export function getSharedRealtimeChannel() {
 }
 
 /**
+ * Safely push a newly placed order to the fast orders_inbox without overwriting concurrent active orders
+ */
+export async function pushOrderToInbox(newOrder) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !newOrder || !newOrder.id) return false;
+  try {
+    const existingInbox = await directRestFetch('orders_inbox');
+    const cutoff = Date.now() - 12 * 60 * 60 * 1000;
+    const activeOthers = Array.isArray(existingInbox)
+      ? existingInbox.filter(io => {
+          if (!io || !io.id || String(io.id) === String(newOrder.id)) return false;
+          const st = String(io.order_status || io.status || '').toLowerCase();
+          if (['delivered', 'cancelled', 'rejected'].includes(st)) return false;
+          const t = new Date(io.created_at || io.updated_at || 0).getTime();
+          return !t || t >= cutoff;
+        }).slice(0, 25)
+      : [];
+    return await syncNodeToSupabase('orders_inbox', [newOrder, ...activeOthers]);
+  } catch (err) {
+    console.warn('[Supabase Inbox] pushOrderToInbox error:', err);
+    return await syncNodeToSupabase('orders_inbox', [newOrder]);
+  }
+}
+
+/**
+ * Single-round-trip append for a newly placed order into remote 'orders' with retry and collision safety
+ */
+export async function appendOrderToRemote(newOrder) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !newOrder || !newOrder.id) return false;
+  const nowIso = new Date().toISOString();
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const remoteOrders = await directRestFetch('orders');
+      if (remoteOrders === null) {
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        return false;
+      }
+      const baseList = Array.isArray(remoteOrders) ? remoteOrders : [];
+      const merged = mergeOrdersSafelyWithRemote(baseList, [newOrder], nowIso);
+
+      if (supabase) {
+        const { error } = await supabase
+          .from('store_kv')
+          .update({ data: merged, updated_at: nowIso })
+          .eq('key', 'orders');
+        if (!error) return true;
+      }
+      const ok = await directRestUpsert('orders', merged);
+      if (ok) return true;
+    } catch (err) {
+      console.warn(`[Supabase Append] Attempt ${attempt + 1} failed:`, err);
+    }
+    if (attempt < 2) {
+      await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+  return false;
+}
+
+/**
  * Ultra-fast Realtime WebSocket Broadcast (< 30ms latency)
  * Delivers order notifications directly to Admin without waiting for database writes!
  */
@@ -299,9 +410,29 @@ export async function broadcastStoreEvent(event, payload) {
     const ch = getSharedRealtimeChannel();
     if (ch) {
       if (ch.state !== 'joined') {
-        ch.subscribe();
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          };
+          const timer = setTimeout(finish, 1200);
+          try {
+            ch.subscribe((status) => {
+              if (status === 'SUBSCRIBED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                clearTimeout(timer);
+                finish();
+              }
+            });
+          } catch {
+            clearTimeout(timer);
+            finish();
+          }
+        });
       }
-      ch.send({
+      await ch.send({
         type: 'broadcast',
         event: event,
         payload: payload

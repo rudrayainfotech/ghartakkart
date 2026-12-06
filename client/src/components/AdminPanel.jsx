@@ -6272,8 +6272,8 @@ Thank you for shopping with ${storeName}! 🙏`;
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-gray-100">
                         <div className="flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-xl bg-gray-100 flex items-center justify-center font-bold text-gray-900">
-                            #{order.id ? String(order.id).slice(-4) : '0000'}
+                          <div className="min-w-[44px] px-2 h-10 rounded-xl bg-gray-100 flex items-center justify-center font-bold text-xs text-gray-900 shrink-0" title={order.id || ''}>
+                            #{order.id ? String(order.id).replace(/^GK-/i, '') : '0000'}
                           </div>
                           <div>
                             <div className="flex items-center gap-2 flex-wrap">

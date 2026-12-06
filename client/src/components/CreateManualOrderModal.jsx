@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { useStore, syncToFirebase, deductOrderStockFromProducts } from '../context/StoreContext.jsx';
-import { fetchNodeFromSupabase, broadcastStoreEvent } from '../supabase.js';
+import { useStore, syncToFirebase, deductOrderStockFromProducts, generateUniqueOrderId, saveOrdersSafely } from '../context/StoreContext.jsx';
+import { fetchNodeFromSupabase, broadcastStoreEvent, pushOrderToInbox, appendOrderToRemote } from '../supabase.js';
 import { playChime } from '../utils/sound.js';
 import { calculateDeliveryTime } from '../utils/haversine.js';
 import {
@@ -355,7 +355,7 @@ export default function CreateManualOrderModal({ isOpen, onClose, onOpenInvoice 
     setIsSubmitting(true);
 
     try {
-      const generatedOrderId = 'GK-M' + Math.floor(1000 + Math.random() * 9000);
+      const generatedOrderId = generateUniqueOrderId(orders, 'GK-M');
       const nowIso = new Date().toISOString();
       const storeOriginLat = Number(settings?.store_lat) || 27.941887;
       const storeOriginLng = Number(settings?.store_lng) || 77.843715;
@@ -394,6 +394,7 @@ export default function CreateManualOrderModal({ isOpen, onClose, onOpenInvoice 
         payment_method: paymentMethod,
         payment_status: paymentStatus,
         order_status: 'Placed',
+        status: 'Placed',
         assigned_staff_id: assignedRiderId || null,
         vendor_id: vendorId === 'custom' ? null : (vendorId || null),
         vendor_name: vendorName.trim() || null,
@@ -444,14 +445,14 @@ export default function CreateManualOrderModal({ isOpen, onClose, onOpenInvoice 
       }
 
       setOrders(mergedOrders);
-      try { localStorage.setItem('gk_orders', JSON.stringify(mergedOrders)); } catch {}
+      saveOrdersSafely(mergedOrders);
 
       // 3. Fast parallel atomic save to Supabase store_kv
       window.__gkLastOrderWrite = Date.now();
       broadcastStoreEvent('NEW_ORDER', newOrder);
       await Promise.all([
-        syncToFirebase('orders', mergedOrders),
-        syncToFirebase('orders_inbox', [newOrder])
+        appendOrderToRemote(newOrder),
+        pushOrderToInbox(newOrder)
       ]);
 
       // Background stock patch in Supabase

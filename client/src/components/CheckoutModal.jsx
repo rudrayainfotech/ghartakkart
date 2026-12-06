@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useStore, syncToFirebase, deductOrderStockFromProducts } from '../context/StoreContext.jsx';
-import { fetchNodeFromSupabase, syncNodeToSupabase, broadcastStoreEvent } from '../supabase.js';
+import { useStore, syncToFirebase, deductOrderStockFromProducts, generateUniqueOrderId, saveOrdersSafely } from '../context/StoreContext.jsx';
+import { fetchNodeFromSupabase, syncNodeToSupabase, broadcastStoreEvent, pushOrderToInbox, appendOrderToRemote } from '../supabase.js';
 import {
   X,
   MapPin,
@@ -263,13 +263,13 @@ export default function CheckoutModal() {
     }
   };
 
-  // Helper: Save new order to Firebase Realtime Database + Deduct Stock + Update Customer Profile
+  // Helper: Save new order to Supabase + Deduct Stock + Update Customer Profile
   const saveOrderToFirebaseAndLocal = async (newOrder) => {
     // 1. Update local Orders state immediately
     let mergedOrders = [newOrder, ...orders.filter(o => o?.id !== newOrder.id)];
     setOrders(mergedOrders);
+    saveOrdersSafely(mergedOrders);
     try {
-      localStorage.setItem('gk_orders', JSON.stringify(mergedOrders));
       if (newOrder?.id) localStorage.setItem('gk_last_customer_order_id', newOrder.id);
       if (newOrder?.customer_phone) localStorage.setItem('gk_last_customer_phone', newOrder.customer_phone);
     } catch {}
@@ -325,26 +325,13 @@ export default function CheckoutModal() {
       localStorage.setItem('gk_products', JSON.stringify(updatedProducts));
     } catch {}
 
-    // 4. PARALLEL ZERO-DELAY DISPATCH TO ADMIN & SUPABASE
+    // 4. RELIABLE ZERO-DROP DISPATCH TO ADMIN & SUPABASE
     window.__gkLastOrderWrite = Date.now();
 
-    // 4a. Immediate WebSocket Broadcast to Admin (< 30ms latency)
+    // 4a. Immediate WebSocket Broadcast to Admin (< 50ms latency)
     broadcastStoreEvent('NEW_ORDER', newOrder);
 
-    // 4b. Concurrent non-blocking background execution of inbox ping, full orders sync, and stock update
-    syncNodeToSupabase('orders_inbox', [newOrder]).catch(e => console.warn('Inbox sync error:', e));
-
-    (async () => {
-      try {
-        const existingRemote = await fetchNodeFromSupabase('orders');
-        let currentOrders = Array.isArray(existingRemote) ? existingRemote : [];
-        const updatedRemote = [newOrder, ...currentOrders.filter(o => o?.id !== newOrder.id)];
-        await syncNodeToSupabase('orders', updatedRemote);
-      } catch (err) {
-        console.warn('Full orders remote sync error:', err);
-      }
-    })();
-
+    // 4b. Background product stock sync (non-blocking)
     (async () => {
       try {
         const latestProducts = await fetchNodeFromSupabase('products');
@@ -357,6 +344,12 @@ export default function CheckoutModal() {
         console.warn('Stock decrement remote sync error:', err);
       }
     })();
+
+    // 4c. Await guaranteed Supabase persistence in BOTH orders_inbox and orders before confirmation screen
+    await Promise.allSettled([
+      pushOrderToInbox(newOrder),
+      appendOrderToRemote(newOrder)
+    ]);
   };
 
   // Auto-detect customer GPS location right from Checkout
@@ -443,7 +436,7 @@ export default function CheckoutModal() {
       return;
     }
 
-    const generatedOrderId = 'GK-' + Math.floor(1000 + Math.random() * 9000);
+    const generatedOrderId = generateUniqueOrderId(orders, 'GK-');
     const amountInPaise = Math.max(100, Math.round(Number(netPayable || 0) * 100));
     const rzpKey = (import.meta.env.VITE_RAZORPAY_KEY_ID || settings?.razorpay_key_id || 'rzp_live_To2EZDjW6D4GZW').trim();
 
@@ -589,7 +582,7 @@ export default function CheckoutModal() {
     const finalMethod = overrideMethod || paymentMethod;
     const isOnline = finalMethod.includes('Razorpay') || finalMethod.includes('Online');
     const finalPaymentStatus = extraMeta?.paymentStatus || (isOnline ? 'Paid' : finalMethod === 'Cash on Delivery' ? 'Pending (COD)' : 'Paid');
-    const generatedOrderId = extraMeta?.orderId || ('GK-' + Math.floor(1000 + Math.random() * 9000));
+    const generatedOrderId = extraMeta?.orderId || generateUniqueOrderId(orders, 'GK-');
     const nowIso = new Date().toISOString();
     const cleanPhone = (customerPhone || '').replace(/\D/g, '').slice(-10);
     const billingAmount = Number(grandTotal || cartSubtotal || 0);
@@ -666,6 +659,7 @@ export default function CheckoutModal() {
       payment_status: finalPaymentStatus,
       razorpay_payment_id: extraMeta?.razorpayPaymentId || null,
       order_status: 'Placed',
+      status: 'Placed',
       subtotal: cartSubtotal,
       delivery_fee: deliveryFee,
       discount: couponDiscount,
@@ -704,7 +698,8 @@ export default function CheckoutModal() {
             : 'Order successfully placed.'
         }
       ],
-      created_at: nowIso
+      created_at: nowIso,
+      updated_at: nowIso
     };
 
     try {
@@ -779,7 +774,7 @@ export default function CheckoutModal() {
       return;
     }
 
-    const generatedOrderId = 'GK-' + Math.floor(1000 + Math.random() * 9000);
+    const generatedOrderId = generateUniqueOrderId(orders, 'GK-');
     const generatedUtr = upiUtr.trim() || 'UPI-APP-' + Math.floor(100000 + Math.random() * 900000);
     const nowIso = new Date().toISOString();
     const cleanPhone = (customerPhone || '').replace(/\D/g, '').slice(-10);
@@ -859,6 +854,7 @@ export default function CheckoutModal() {
       payment_status: 'Paid (UPI Received)',
       upi_ref: generatedUtr,
       order_status: 'Placed',
+      status: 'Placed',
       subtotal: cartSubtotal,
       delivery_fee: deliveryFee,
       discount: couponDiscount,
@@ -889,7 +885,8 @@ export default function CheckoutModal() {
             : `UPI payment received (Ref: ${generatedUtr}). Order confirmed.`
         }
       ],
-      created_at: nowIso
+      created_at: nowIso,
+      updated_at: nowIso
     };
 
     try {

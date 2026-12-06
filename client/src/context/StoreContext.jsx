@@ -3,7 +3,7 @@ import { calculateHaversineDistance, getStoreOperatingStatus } from '../utils/ha
 import { playChime } from '../utils/sound.js';
 import { sendOrderNotification } from '../utils/notifications.js';
 import { UNIFIED_DEFAULT_PRODUCTS } from '../data/unifiedProducts.js';
-import { supabase, isSupabaseConfigured, syncNodeToSupabase, updateNodeItemInSupabase, fetchNodeFromSupabase, subscribeStoreKv, broadcastStoreEvent } from '../supabase.js';
+import { supabase, isSupabaseConfigured, syncNodeToSupabase, updateNodeItemInSupabase, fetchNodeFromSupabase, subscribeStoreKv, broadcastStoreEvent, isDifferentOrderCollision } from '../supabase.js';
 
 const StoreContext = createContext();
 
@@ -596,6 +596,24 @@ export const saveOrdersSafely = (ordersList) => {
     } catch {}
   }
 };
+
+// Collision-free unique Order ID generator (6-digit epoch + random suffix, checked against existing orders)
+export function generateUniqueOrderId(existingOrders = [], prefix = 'GK-') {
+  const usedIds = new Set(
+    (Array.isArray(existingOrders) ? existingOrders : [])
+      .map(o => (o && o.id ? String(o.id).trim().toUpperCase() : ''))
+      .filter(Boolean)
+  );
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const timeTail = String(Date.now()).slice(-4);
+    const randTail = String(Math.floor(10 + Math.random() * 90));
+    const candidate = `${prefix}${timeTail}${randTail}`;
+    if (!usedIds.has(candidate.toUpperCase())) {
+      return candidate;
+    }
+  }
+  return `${prefix}${Date.now().toString().slice(-6)}${Math.floor(10 + Math.random() * 90)}`;
+}
 
 function normalizeFirebaseList(data) {
   if (!data) return null;
@@ -1460,66 +1478,111 @@ export function StoreProvider({ children }) {
   const mergeSingleOrder = (incomingOrder) => {
     if (!incomingOrder || !incomingOrder.id) return;
 
-    // If order was recently updated by admin in this window, keep the local version
+    // If order was recently updated by admin in this window (and is the same order), keep the local version
     if (window.__gkRecentlyUpdatedOrders && window.__gkRecentlyUpdatedOrders.has(incomingOrder.id)) {
       const recent = window.__gkRecentlyUpdatedOrders.get(incomingOrder.id);
-      if (Date.now() - recent.time < 60000) {
+      if (Date.now() - recent.time < 60000 && !isDifferentOrderCollision(recent.order, incomingOrder)) {
         return;
       }
     }
+
+    const isAdminTerminal = typeof window !== 'undefined' && (
+      window.location.pathname.includes('admin') ||
+      window.location.href.includes('admin') ||
+      Boolean(adminAuth)
+    );
+
+    let shouldNotifyNewOrder = false;
 
     setOrders(prevOrders => {
       const currentList = Array.isArray(prevOrders) ? [...prevOrders] : [];
       const idx = currentList.findIndex(o => o && o.id === incomingOrder.id);
       let nextList;
       if (idx === -1) {
+        if (!knownOrderIdsRef.current.has(incomingOrder.id)) {
+          shouldNotifyNewOrder = true;
+        }
         nextList = [incomingOrder, ...currentList].sort(
           (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
         );
       } else {
         const existing = currentList[idx];
-        const exRank = getOrderStatusRank(existing);
-        const inRank = getOrderStatusRank(incomingOrder);
-
-        // Status rank preservation: a higher-rank status (e.g. Delivered=5 or Cancelled=6) must NEVER be reverted by an incoming poll of lower rank
-        if (exRank > inRank && inRank > 0) {
-          return prevOrders;
-        }
-
-        const exTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
-        const inTime = new Date(incomingOrder.updated_at || incomingOrder.created_at || 0).getTime();
-
-        if (inRank > exRank || inTime >= exTime) {
-          // Guard against stale incoming items overwriting newer local edits
-          const preserveExistingItems = exTime > inTime && Array.isArray(existing.items) && existing.items.length > 0;
-          const mergedItems = preserveExistingItems ? existing.items : (incomingOrder.items || existing.items);
-          const mergedTotal = preserveExistingItems ? (existing.total ?? incomingOrder.total) : (incomingOrder.total ?? existing.total);
-          const mergedSubtotal = preserveExistingItems ? (existing.subtotal ?? incomingOrder.subtotal) : (incomingOrder.subtotal ?? existing.subtotal);
-
-          currentList[idx] = {
-            ...existing,
-            ...incomingOrder,
-            items: mergedItems,
-            total: mergedTotal,
-            subtotal: mergedSubtotal,
-            updated_at: (exTime > inTime ? existing.updated_at : incomingOrder.updated_at) || new Date().toISOString()
-          };
-          nextList = [...currentList];
+        if (isDifferentOrderCollision(existing, incomingOrder)) {
+          const exCreated = new Date(existing.created_at || 0).getTime();
+          const inCreated = new Date(incomingOrder.created_at || 0).getTime();
+          if (inCreated > exCreated) {
+            const archiveId = `${existing.id}-H${Math.floor(exCreated / 1000)}`;
+            const archivedExisting = { ...existing, id: archiveId, original_collided_id: existing.id };
+            const cleanStatus = incomingOrder.order_status || incomingOrder.status || 'Placed';
+            const cleanIncoming = {
+              ...incomingOrder,
+              order_status: cleanStatus,
+              status: cleanStatus,
+              updated_at: incomingOrder.updated_at || incomingOrder.created_at || new Date().toISOString()
+            };
+            const withoutOld = currentList.filter((_, i) => i !== idx && !currentList[i]?.id?.startsWith?.(archiveId));
+            nextList = [cleanIncoming, ...withoutOld, archivedExisting].sort(
+              (a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)
+            );
+            shouldNotifyNewOrder = true;
+          } else {
+            return prevOrders;
+          }
         } else {
-          return prevOrders;
+          const exRank = getOrderStatusRank(existing);
+          const inRank = getOrderStatusRank(incomingOrder);
+
+          // Status rank preservation: a higher-rank status (e.g. Delivered=5 or Cancelled=6) must NEVER be reverted by an incoming poll of lower rank
+          if (exRank > inRank && inRank > 0) {
+            return prevOrders;
+          }
+
+          const exTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
+          const inTime = new Date(incomingOrder.updated_at || incomingOrder.created_at || 0).getTime();
+
+          if (inRank > exRank || inTime >= exTime) {
+            // Guard against stale incoming items overwriting newer local edits
+            const preserveExistingItems = exTime > inTime && Array.isArray(existing.items) && existing.items.length > 0;
+            const mergedItems = preserveExistingItems ? existing.items : (incomingOrder.items || existing.items);
+            const mergedTotal = preserveExistingItems ? (existing.total ?? incomingOrder.total) : (incomingOrder.total ?? existing.total);
+            const mergedSubtotal = preserveExistingItems ? (existing.subtotal ?? incomingOrder.subtotal) : (incomingOrder.subtotal ?? existing.subtotal);
+
+            currentList[idx] = {
+              ...existing,
+              ...incomingOrder,
+              items: mergedItems,
+              total: mergedTotal,
+              subtotal: mergedSubtotal,
+              updated_at: (exTime > inTime ? existing.updated_at : incomingOrder.updated_at) || new Date().toISOString()
+            };
+            nextList = [...currentList];
+          } else {
+            return prevOrders;
+          }
         }
       }
+      knownOrderIdsRef.current.add(incomingOrder.id);
       ordersRef.current = nextList;
       saveOrdersSafely(nextList);
       return nextList;
     });
+
+    if (shouldNotifyNewOrder && isAdminTerminal) {
+      const st = String(incomingOrder.order_status || incomingOrder.status || '').toLowerCase();
+      const isPlaced = st === 'placed' || st === 'pending';
+      const orderTime = new Date(incomingOrder.created_at || 0).getTime();
+      if (isPlaced && (Date.now() - orderTime) < 15 * 60 * 1000) {
+        if (adminSoundEnabled) {
+          playChime('new_order');
+        }
+        sendOrderNotification(incomingOrder, true);
+      }
+    }
   };
 
   // Smart Order Merger: merges Supabase orders with local gk_orders by updated_at
-  // and automatically heals Supabase store_kv if local orders were missing remotely
   const mergeAndSyncOrders = async (remoteOrdersRaw, isBackgroundPoll = false) => {
     const isRecentLocalWrite = window.__gkLastOrderWrite && (Date.now() - window.__gkLastOrderWrite < 8000);
-    if (isRecentLocalWrite) return;
 
     // Ensure valid order objects with an id are kept
     const isGenuineOrder = (o) => Boolean(o && typeof o === 'object' && o.id);
@@ -1554,6 +1617,35 @@ export function StoreProvider({ children }) {
       const existingRemote = orderMap.get(lOrder.id);
       if (!existingRemote) {
         orderMap.set(lOrder.id, lOrder);
+      } else if (isDifferentOrderCollision(existingRemote, lOrder)) {
+        // Two different orders collided on the same ID: preserve both, keeping the newer order on the primary ID!
+        const rCreated = new Date(existingRemote.created_at || 0).getTime();
+        const lCreated = new Date(lOrder.created_at || 0).getTime();
+        if (lCreated > rCreated) {
+          const archiveId = `${existingRemote.id}-H${Math.floor(rCreated / 1000)}`;
+          if (!orderMap.has(archiveId)) {
+            orderMap.set(archiveId, { ...existingRemote, id: archiveId, original_collided_id: existingRemote.id });
+          }
+          const cleanStatus = lOrder.order_status || lOrder.status || 'Placed';
+          orderMap.set(lOrder.id, {
+            ...lOrder,
+            order_status: cleanStatus,
+            status: cleanStatus,
+            updated_at: lOrder.updated_at || lOrder.created_at || new Date().toISOString()
+          });
+        } else {
+          const archiveId = `${lOrder.id}-H${Math.floor(lCreated / 1000)}`;
+          if (!orderMap.has(archiveId)) {
+            orderMap.set(archiveId, { ...lOrder, id: archiveId, original_collided_id: lOrder.id });
+          }
+          // Ensure remote newer order doesn't carry stale collided status
+          const cleanStatus = existingRemote.order_status || existingRemote.status || 'Placed';
+          orderMap.set(existingRemote.id, {
+            ...existingRemote,
+            order_status: cleanStatus,
+            status: cleanStatus
+          });
+        }
       } else {
         const isRecent = window.__gkRecentlyUpdatedOrders && window.__gkRecentlyUpdatedOrders.has(lOrder.id) && (Date.now() - window.__gkRecentlyUpdatedOrders.get(lOrder.id).time < 60000);
         const rRank = getOrderStatusRank(existingRemote);
@@ -1562,7 +1654,7 @@ export function StoreProvider({ children }) {
         const lTime = new Date(lOrder.updated_at || lOrder.created_at || 0).getTime();
 
         // Status rank preservation: local higher-rank or recently updated locally takes precedence
-        if (isRecent || lRank > rRank || (lRank === rRank && lTime > rTime)) {
+        if (isRecent || isRecentLocalWrite || lRank > rRank || (lRank === rRank && lTime > rTime)) {
           orderMap.set(lOrder.id, { ...existingRemote, ...lOrder });
         }
       }
@@ -1572,7 +1664,10 @@ export function StoreProvider({ children }) {
     if (window.__gkRecentlyUpdatedOrders && window.__gkRecentlyUpdatedOrders.size > 0) {
       for (const [id, record] of window.__gkRecentlyUpdatedOrders.entries()) {
         if (record && record.order && (Date.now() - record.time < 60000)) {
-          orderMap.set(id, record.order);
+          const cur = orderMap.get(id);
+          if (!cur || !isDifferentOrderCollision(record.order, cur)) {
+            orderMap.set(id, record.order);
+          }
         }
       }
     }
@@ -1634,6 +1729,23 @@ export function StoreProvider({ children }) {
         const existing = map.get(inOrd.id);
         if (!existing) {
           map.set(inOrd.id, inOrd);
+        } else if (isDifferentOrderCollision(existing, inOrd)) {
+          // Brand new order in inbox collided with an older historical order ID
+          const exCreated = new Date(existing.created_at || 0).getTime();
+          const inCreated = new Date(inOrd.created_at || 0).getTime();
+          if (inCreated > exCreated) {
+            const archiveId = `${existing.id}-H${Math.floor(exCreated / 1000)}`;
+            if (!map.has(archiveId)) {
+              map.set(archiveId, { ...existing, id: archiveId, original_collided_id: existing.id });
+            }
+            const cleanStatus = inOrd.order_status || inOrd.status || 'Placed';
+            map.set(inOrd.id, {
+              ...inOrd,
+              order_status: cleanStatus,
+              status: cleanStatus,
+              updated_at: inOrd.updated_at || inOrd.created_at
+            });
+          }
         } else {
           const exRank = getOrderStatusRank(existing);
           const inRank = getOrderStatusRank(inOrd);
@@ -1663,7 +1775,6 @@ export function StoreProvider({ children }) {
     if (isPollingOrdersRef.current) return;
     isPollingOrdersRef.current = true;
     try {
-      const isRecentOrderWrite = window.__gkLastOrderWrite && (Date.now() - window.__gkLastOrderWrite < 8000);
       const now = Date.now();
       const shouldSyncFull = !lastFullOrdersPollRef.current || (now - lastFullOrdersPollRef.current > 6000);
 
@@ -1677,24 +1788,22 @@ export function StoreProvider({ children }) {
           fetchNodeFromSupabase('orders'),
           fetchNodeFromSupabase('settings')
         ]);
-        if (!isRecentOrderWrite) {
-          const combinedOrders = combineOrdersAndInbox(sbOrders, sbInbox);
-          if (combinedOrders.length > 0) {
-            await mergeAndSyncOrders(combinedOrders, true);
-          }
+        const combinedOrders = combineOrdersAndInbox(sbOrders, sbInbox);
+        if (combinedOrders.length > 0) {
+          await mergeAndSyncOrders(combinedOrders, true);
         }
         if (sbSettings && typeof sbSettings === 'object') {
           setSettings(prev => ({ ...prev, ...sbSettings }));
         }
       } else {
         const sbInbox = await sbInboxPromise;
-        if (!isRecentOrderWrite && Array.isArray(sbInbox) && sbInbox.length > 0) {
+        if (Array.isArray(sbInbox) && sbInbox.length > 0) {
           const activeInbox = sbInbox.filter(io => {
             if (!io || !io.id) return false;
             const inStatus = String(io.order_status || io.status || '').toLowerCase();
             if (['delivered', 'cancelled', 'rejected'].includes(inStatus)) return false;
             const existing = (ordersRef.current || orders).find(o => o && o.id === io.id);
-            if (existing) {
+            if (existing && !isDifferentOrderCollision(existing, io)) {
               const exRank = getOrderStatusRank(existing);
               const inRank = getOrderStatusRank(io);
               if (exRank >= 5 && inRank < exRank) return false;
