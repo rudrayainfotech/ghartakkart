@@ -365,19 +365,19 @@ export default function CartDrawer() {
             );
           })()}
 
-          {/* Loyalty Stamp Offer Progress Banner (Order >= ₹250 = 1 Stamp ⭐, 10 Stamps = Free Gift 🎁) */}
-          {cart.length > 0 && (
+          {/* Loyalty Stamp Offer Progress Banner (Stops once gift is won or when Admin stops offer) */}
+          {cart.length > 0 && settings?.stamp_offer_active !== false && !customerStampStatus?.hasWonGift && (
             <div className="bg-gradient-to-r from-amber-50 via-yellow-50 to-orange-50 border-b border-amber-200 px-4 py-2 text-xs flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 font-extrabold text-amber-950">
                 <span>🎖️</span>
-                {grandTotal >= 250 ? (
-                  <span>+1 Loyalty Stamp ⭐ Unlocked! ({customerStampStatus?.activeStamps || 0}/10 → {(customerStampStatus?.activeStamps || 0) + 1}/10)</span>
+                {grandTotal >= (customerStampStatus?.stampMinOrder || 250) ? (
+                  <span>+1 Loyalty Stamp ⭐ Unlocked! ({customerStampStatus?.activeStamps || 0}/{customerStampStatus?.stampTargetCount || 10} → {(customerStampStatus?.activeStamps || 0) + 1}/{customerStampStatus?.stampTargetCount || 10})</span>
                 ) : (
-                  <span>Add ₹{Math.max(1, 250 - grandTotal).toFixed(0)} more to get +1 Stamp ⭐ (10⭐ = Free Gift 🎁)</span>
+                  <span>Add ₹{Math.max(1, (customerStampStatus?.stampMinOrder || 250) - grandTotal).toFixed(0)} more to get +1 Stamp ⭐ ({customerStampStatus?.stampTargetCount || 10}⭐ = Free Gift 🎁)</span>
                 )}
               </div>
               <span className="text-[10px] font-black bg-amber-600 text-white px-2 py-0.5 rounded-full shrink-0">
-                {customerStampStatus?.activeStamps || 0}/10 ⭐
+                {customerStampStatus?.activeStamps || 0}/{customerStampStatus?.stampTargetCount || 10} ⭐
               </span>
             </div>
           )}

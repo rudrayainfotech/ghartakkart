@@ -155,7 +155,11 @@ export default function AdminPanel() {
     blockedCustomers,
     blockCustomer,
     unblockCustomer,
-    isCustomerBlocked
+    isCustomerBlocked,
+
+    // Surprise Gift Fulfillments (Shared Context)
+    giftFulfillments,
+    setGiftFulfillments
   } = useStore();
 
   const currentRole = adminAuth?.user?.role || adminAuth?.role || 'super_admin';
@@ -681,20 +685,12 @@ Thank you for shopping with ${storeName}! 🙏`;
   // Stamp Customers Module State
   const [stampCustomerSearch, setStampCustomerSearch] = useState('');
   const [stampCustomerFilter, setStampCustomerFilter] = useState('all'); // 'all' | 'gift_eligible' | 'active' | 'fulfilled'
-  const [giftFulfillments, setGiftFulfillments] = useState(() => {
-    try {
-      const saved = localStorage.getItem('gk_gift_fulfillments');
-      return saved ? JSON.parse(saved) : {};
-    } catch {
-      return {};
-    }
-  });
 
   // Load gift fulfillments on initial render
   React.useEffect(() => {
     fetchNodeFromSupabase('gift_fulfillments')
       .then(data => {
-        if (data && typeof data === 'object') {
+        if (data && typeof data === 'object' && setGiftFulfillments) {
           setGiftFulfillments(data);
           try { localStorage.setItem('gk_gift_fulfillments', JSON.stringify(data)); } catch {}
         }
@@ -924,11 +920,15 @@ Thank you for shopping with ${storeName}! 🙏`;
   const [storeGpsMsg, setStoreGpsMsg] = useState('');
   const settingsInitializedRef = React.useRef(false);
 
-  // Cashback Offer & Customer Wallet Controls State
+  // Cashback Offer, Stamp Loyalty Offer & Customer Wallet Controls State
   const [cashbackActive, setCashbackActive] = useState(settings?.cashback_active !== false);
   const [cashbackPercentage, setCashbackPercentage] = useState(settings?.cashback_percentage ?? 1);
   const [cashbackMinOrder, setCashbackMinOrder] = useState(settings?.cashback_min_order ?? 500);
   const [cashbackMaxPerOrder, setCashbackMaxPerOrder] = useState(settings?.cashback_max_per_order ?? 50);
+
+  const [stampOfferActive, setStampOfferActive] = useState(settings?.stamp_offer_active !== false);
+  const [stampMinOrder, setStampMinOrder] = useState(settings?.stamp_min_order ?? 250);
+  const [stampTargetCount, setStampTargetCount] = useState(settings?.stamp_target_count ?? 10);
 
   const [walletRedemptionActive, setWalletRedemptionActive] = useState(settings?.wallet_redemption_active !== false);
   const [walletMaxUsePercent, setWalletMaxUsePercent] = useState(settings?.wallet_max_use_percent ?? 100);
@@ -962,6 +962,9 @@ Thank you for shopping with ${storeName}! 🙏`;
         if (settings.cashback_percentage !== undefined) setCashbackPercentage(settings.cashback_percentage);
         if (settings.cashback_min_order !== undefined) setCashbackMinOrder(settings.cashback_min_order);
         if (settings.cashback_max_per_order !== undefined) setCashbackMaxPerOrder(settings.cashback_max_per_order);
+        if (settings.stamp_offer_active !== undefined) setStampOfferActive(settings.stamp_offer_active !== false);
+        if (settings.stamp_min_order !== undefined) setStampMinOrder(settings.stamp_min_order);
+        if (settings.stamp_target_count !== undefined) setStampTargetCount(settings.stamp_target_count);
         if (settings.wallet_redemption_active !== undefined) setWalletRedemptionActive(settings.wallet_redemption_active !== false);
         if (settings.wallet_max_use_percent !== undefined) setWalletMaxUsePercent(settings.wallet_max_use_percent);
         if (settings.wallet_max_use_amount !== undefined) setWalletMaxUseAmount(settings.wallet_max_use_amount);
@@ -2145,8 +2148,9 @@ Thank you for shopping with ${storeName}! 🙏`;
       if (!isCancelled) {
         c.totalOrders += 1;
         c.totalSpend += Number(o.total) || 0;
-        // Orders >= Rs 250 earn a stamp ONLY IF NOT CANCELLED
-        if ((Number(o.total) || 0) >= 250 || o.earned_stamp) {
+        // Orders >= stamp_min_order earn a stamp ONLY IF NOT CANCELLED
+        const minStampAmt = Math.max(1, Number(settings?.stamp_min_order ?? 250) || 250);
+        if ((Number(o.total) || 0) >= minStampAmt || o.earned_stamp) {
           c.qualifyingOrders.push(o);
         }
       }
@@ -2183,24 +2187,28 @@ Thank you for shopping with ${storeName}! 🙏`;
     }
 
     return Array.from(map.values()).map(c => {
-      // ONLY valid non-cancelled qualifying orders count
+      const targetStamps = Math.max(1, Number(settings?.stamp_target_count ?? 10) || 10);
+      // ONLY valid non-cancelled qualifying orders count; stops at targetStamps once gift is won
       const qualCount = c.qualifyingOrders.length;
-      const activeStamps = qualCount % 10;
-      const giftsEarned = Math.max(Math.floor(qualCount / 10), c.surpriseGifts);
-      const isGiftEligible = qualCount >= 10 || giftsEarned > 0;
-      const isFulfilled = !!giftFulfillments[c.phone]?.fulfilled || !!giftFulfillments[c.cleanPhone]?.fulfilled;
+      const isFulfilled = !!giftFulfillments?.[c.phone]?.fulfilled || !!giftFulfillments?.[c.cleanPhone]?.fulfilled;
+      const hasWonGift = qualCount >= targetStamps || isFulfilled || c.surpriseGifts > 0;
+      const activeStamps = hasWonGift ? targetStamps : qualCount;
+      const giftsEarned = hasWonGift ? 1 : 0;
+      const isGiftEligible = hasWonGift;
       const walletBalance = Number(wallets?.[c.cleanPhone]?.balance ?? 0);
       return {
         ...c,
         walletBalance,
         totalQualifying: qualCount,
         activeStamps,
+        targetStamps,
         giftsEarned,
+        hasWonGift,
         isGiftEligible,
         isFulfilled
       };
     });
-  }, [orders, customerUser, giftFulfillments, wallets, blockedCustomers]);
+  }, [orders, customerUser, giftFulfillments, wallets, blockedCustomers, settings?.stamp_target_count]);
 
   const filteredStampCustomers = stampCustomers.filter(c => {
     const q = stampCustomerSearch.toLowerCase().trim();
@@ -2223,7 +2231,7 @@ Thank you for shopping with ${storeName}! 🙏`;
       return c.isFulfilled;
     }
     if (stampCustomerFilter === 'active') {
-      return c.activeStamps > 0;
+      return c.activeStamps > 0 && !c.hasWonGift;
     }
     if (stampCustomerFilter === 'wallet') {
       return (c.walletBalance || 0) > 0;
@@ -3263,7 +3271,7 @@ Thank you for shopping with ${storeName}! 🙏`;
     await syncToFirebase('settings', updatedSettings);
   };
 
-  // Save Cashback Offer & Customer Wallet Usage Configuration -> Syncs to Firebase RTDB
+  // Save Cashback Offer, Stamp Offer & Customer Wallet Usage Configuration -> Syncs to Supabase
   const handleSaveCashbackSettings = async (overrides = {}) => {
     setIsSavingCashbackSettings(true);
     const updatedSettings = {
@@ -3272,6 +3280,9 @@ Thank you for shopping with ${storeName}! 🙏`;
       cashback_percentage: Number(overrides.cashback_percentage !== undefined ? overrides.cashback_percentage : cashbackPercentage),
       cashback_min_order: Number(overrides.cashback_min_order !== undefined ? overrides.cashback_min_order : cashbackMinOrder),
       cashback_max_per_order: Number(overrides.cashback_max_per_order !== undefined ? overrides.cashback_max_per_order : cashbackMaxPerOrder),
+      stamp_offer_active: overrides.stamp_offer_active !== undefined ? overrides.stamp_offer_active : stampOfferActive,
+      stamp_min_order: Math.max(1, Number(overrides.stamp_min_order !== undefined ? overrides.stamp_min_order : stampMinOrder) || 250),
+      stamp_target_count: Math.max(1, Number(overrides.stamp_target_count !== undefined ? overrides.stamp_target_count : stampTargetCount) || 10),
       wallet_redemption_active: overrides.wallet_redemption_active !== undefined ? overrides.wallet_redemption_active : walletRedemptionActive,
       wallet_max_use_percent: Number(overrides.wallet_max_use_percent !== undefined ? overrides.wallet_max_use_percent : walletMaxUsePercent),
       wallet_max_use_amount: Number(overrides.wallet_max_use_amount !== undefined ? overrides.wallet_max_use_amount : walletMaxUseAmount),
@@ -3281,8 +3292,20 @@ Thank you for shopping with ${storeName}! 🙏`;
     try { localStorage.setItem('gk_settings', JSON.stringify(updatedSettings)); } catch {}
     await syncToFirebase('settings', updatedSettings);
     setIsSavingCashbackSettings(false);
-    setCashbackSettingsSavedMsg('✅ Cashback & Customer Wallet rules saved and live!');
+    setCashbackSettingsSavedMsg('✅ Reward Offers & Wallet rules saved and live!');
     setTimeout(() => setCashbackSettingsSavedMsg(''), 4000);
+  };
+
+  const handleToggleStampOfferActive = async () => {
+    const nextVal = !stampOfferActive;
+    setStampOfferActive(nextVal);
+    await handleSaveCashbackSettings({ stamp_offer_active: nextVal });
+    if (addAuditLog) {
+      addAuditLog({
+        action: nextVal ? 'Stamp Offer Started' : 'Stamp Offer Stopped',
+        details: `${isStaff ? `Staff ${activeStaffName}` : 'Super Admin'} ${nextVal ? 'STARTED' : 'STOPPED'} the 10-Stamp Surprise Gift Offer storewide`
+      });
+    }
   };
 
   const handleToggleCashbackActive = async () => {
@@ -9307,6 +9330,55 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
               </div>
             </div>
 
+            {/* Stamp Loyalty & Surprise Gift Global Start / Stop Control */}
+            <div className={`p-4 sm:p-5 rounded-2xl border-2 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4 transition-all ${
+              stampOfferActive
+                ? 'bg-gradient-to-r from-amber-50 via-yellow-50 to-orange-50 border-amber-300'
+                : 'bg-gray-50 border-gray-300'
+            }`}>
+              <div className="flex items-start gap-3">
+                <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-black text-xl shadow-xs shrink-0 ${
+                  stampOfferActive ? 'bg-amber-500 text-white' : 'bg-gray-300 text-gray-600'
+                }`}>
+                  🎖️
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="font-extrabold text-sm text-gray-900">
+                      10-Stamp Surprise Gift Loyalty Offer (₹{stampMinOrder}+ = 1 Stamp)
+                    </h4>
+                    <span className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border ${
+                      stampOfferActive
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-rose-100 text-rose-800 border-rose-300'
+                    }`}>
+                      {stampOfferActive ? '● OFFER RUNNING LIVE' : '○ OFFER STOPPED'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-600 mt-1">
+                    {stampOfferActive
+                      ? `Customers earn 1 Stamp per ₹${stampMinOrder}+ order. Once a customer reaches ${stampTargetCount} stamps and wins their Surprise Gift, their stamp card automatically stops at ${stampTargetCount}/${stampTargetCount}.`
+                      : 'Stamp Offer is currently STOPPED. All stamp banners and new stamp collection are hidden on the customer website until you start it again.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleToggleStampOfferActive}
+                  disabled={isSavingCashbackSettings}
+                  className={`px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 shadow-sm cursor-pointer disabled:opacity-50 ${
+                    stampOfferActive
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                >
+                  <span>{stampOfferActive ? '🛑 Stop Stamp Offer' : '▶️ Start Stamp Offer'}</span>
+                </button>
+              </div>
+            </div>
+
             {/* Quick Metrics Cards */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
               <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
@@ -9802,6 +9874,129 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
             </div>
 
             {/* ========================================================= */}
+            {/* STAMP LOYALTY & SURPRISE GIFT OFFER START / STOP CONTROL  */}
+            {/* ========================================================= */}
+            <div className={`rounded-3xl border-2 shadow-sm p-5 md:p-6 space-y-4 transition-all ${
+              stampOfferActive
+                ? 'bg-gradient-to-br from-amber-50/70 via-white to-orange-50/40 border-amber-300'
+                : 'bg-gradient-to-br from-slate-50 via-white to-rose-50/30 border-rose-200'
+            }`}>
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-black text-xl shadow-sm shrink-0 ${
+                    stampOfferActive ? 'bg-amber-500 text-white' : 'bg-rose-600 text-white'
+                  }`}>
+                    🎖️
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="font-extrabold text-gray-900 text-base">
+                        10-Stamp Surprise Gift Offer Control
+                      </h4>
+                      <span className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border ${
+                        stampOfferActive
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          : 'bg-rose-100 text-rose-800 border-rose-300'
+                      }`}>
+                        {stampOfferActive ? '● Offer Started (Live)' : '○ Offer Stopped'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-600 mt-1">
+                      Start or Stop the Stamp Gift Offer anytime. When a customer completes {stampTargetCount} stamps and wins their gift, their stamp card automatically stops at {stampTargetCount}/{stampTargetCount} so they do not keep collecting duplicate gifts.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleToggleStampOfferActive}
+                    disabled={isSavingCashbackSettings}
+                    className={`px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 shadow-sm border cursor-pointer disabled:opacity-50 ${
+                      stampOfferActive
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700'
+                        : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700'
+                    }`}
+                  >
+                    <span>{stampOfferActive ? '🛑 Stop Stamp Offer' : '▶️ Start Stamp Offer'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-amber-100/80">
+                <div>
+                  <label className="block text-xs font-extrabold text-gray-700 mb-1">
+                    Stamp Offer Status
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStampOfferActive(true)}
+                      className={`py-2 px-3 text-xs font-black rounded-xl border text-center transition-all cursor-pointer ${
+                        stampOfferActive
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                          : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      🟢 Start (ON)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStampOfferActive(false)}
+                      className={`py-2 px-3 text-xs font-black rounded-xl border text-center transition-all cursor-pointer ${
+                        !stampOfferActive
+                          ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                          : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      🔴 Stop (OFF)
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    Min Order for 1 Stamp (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="10"
+                    value={stampMinOrder}
+                    onChange={(e) => setStampMinOrder(Math.max(1, Number(e.target.value) || 250))}
+                    className="w-full px-3 py-2 text-xs font-extrabold rounded-xl border border-gray-200 focus:ring-2 focus:ring-amber-500 focus:outline-none bg-white"
+                  />
+                  <span className="text-[10px] text-gray-400 mt-0.5 block">Default: ₹250</span>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    Stamps Needed to Win Gift
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min="1"
+                      max="50"
+                      value={stampTargetCount}
+                      onChange={(e) => setStampTargetCount(Math.max(1, Number(e.target.value) || 10))}
+                      className="w-full px-3 py-2 text-xs font-extrabold rounded-xl border border-gray-200 focus:ring-2 focus:ring-amber-500 focus:outline-none bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSaveCashbackSettings()}
+                      disabled={isSavingCashbackSettings}
+                      className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl shrink-0 cursor-pointer shadow-xs"
+                    >
+                      Save
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-gray-400 mt-0.5 block">Default: 10 Stamps (Stops after winning)</span>
+                </div>
+              </div>
+            </div>
+
+            {/* ========================================================= */}
             {/* CASHBACK OFFER & WALLET USAGE CONTROLS CARD                */}
             {/* ========================================================= */}
             <div className="bg-gradient-to-br from-white via-amber-50/20 to-emerald-50/30 rounded-3xl border border-amber-200 shadow-sm p-5 md:p-6 space-y-6">
@@ -10101,7 +10296,7 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
                   { id: 'all', label: `All (${stampCustomers.length})` },
                   { id: 'wallet', label: `👛 With Wallet (${stampCustomers.filter(c => (c.walletBalance || 0) > 0).length})` },
                   { id: 'gift_eligible', label: `🎁 Gift Eligible (${stampCustomers.filter(c => c.isGiftEligible && !c.isFulfilled).length})` },
-                  { id: 'active', label: `⭐ Active Stamps (${stampCustomers.filter(c => c.activeStamps > 0).length})` },
+                  { id: 'active', label: `⭐ Collecting (${stampCustomers.filter(c => c.activeStamps > 0 && !c.hasWonGift).length})` },
                   { id: 'fulfilled', label: `✅ Gift Handed Over (${stampCustomers.filter(c => c.isFulfilled).length})` },
                   { id: 'blocked', label: `🚫 Blocked (${stampCustomers.filter(c => isCustomerBlocked(c.phone)).length})` }
                 ].map(f => (
@@ -10184,13 +10379,13 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
                             {customer.isGiftEligible && !customer.isFulfilled && (
                               <span className="bg-amber-500 text-white text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full flex items-center gap-1 animate-pulse">
                                 <Gift className="w-3 h-3" />
-                                10 Stamps Achieved: Surprise Gift Unlocked!
+                                {customer.targetStamps || 10} Stamps Won: Gift Pending (Stamps Stopped)
                               </span>
                             )}
                             {customer.isFulfilled && (
                               <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1">
                                 <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                Surprise Gift Handed Over
+                                Surprise Gift Handed Over (Stamps Stopped)
                               </span>
                             )}
                           </div>
@@ -10306,15 +10501,22 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
 
                       {/* 10-Stamp Visual Progress Bar */}
                       <div className="mt-4 pt-4 border-t border-gray-100 space-y-3">
-                        <div className="flex items-center justify-between text-xs">
+                        <div className="flex items-center justify-between text-xs flex-wrap gap-2">
                           <div className="flex items-center gap-2">
                             <span className="font-extrabold text-gray-900">Active Stamp Card:</span>
                             <span className="font-black text-amber-600 bg-amber-100 px-2 py-0.5 rounded-full text-[11px]">
-                              {customer.activeStamps} of 10 Collected ⭐
+                              {customer.activeStamps} of {customer.targetStamps || 10} Collected ⭐
                             </span>
+                            {customer.hasWonGift && (
+                              <span className="font-black text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full text-[10px]">
+                                🛑 Stopped (Gift Won)
+                              </span>
+                            )}
                           </div>
                           <span className="text-gray-400 text-[11px]">
-                            {10 - customer.activeStamps === 0 ? '10/10 Complete!' : `${10 - customer.activeStamps} more orders (≥ ₹250) needed for surprise home gift`}
+                            {customer.hasWonGift
+                              ? `${customer.targetStamps || 10}/${customer.targetStamps || 10} Complete! Stamp reward stopped after winning gift.`
+                              : `${Math.max(0, (customer.targetStamps || 10) - customer.activeStamps)} more orders (≥ ₹${stampMinOrder}) needed for surprise home gift`}
                           </span>
                         </div>
 
@@ -11955,9 +12157,9 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
                   <div className="bg-white p-5 rounded-2xl border border-gray-200 shadow-sm">
                     <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider block">Surprise Home Gifts Won</span>
                     <span className="text-2xl font-black text-emerald-600 mt-1 block">
-                      🎁 {orders.filter(o => o.surprise_gift_awarded).length}
+                      🎁 {stampCustomers.filter(c => c.hasWonGift).length}
                     </span>
-                    <span className="text-[10px] text-emerald-700 font-semibold mt-0.5 block">10-stamp milestone rewards</span>
+                    <span className="text-[10px] text-emerald-700 font-semibold mt-0.5 block">10-stamp milestone rewards (Auto-stopped on win)</span>
                   </div>
                 </div>
 
@@ -13261,6 +13463,55 @@ ${order.admin_remark ? `📝 *Admin Note:* ${order.admin_remark}\n` : ''}
                 >
                   <FileSpreadsheet className="w-4 h-4" />
                   <span>Download Audit Log Excel</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Stamp Loyalty & Surprise Gift Global Start / Stop Control */}
+            <div className={`p-4 sm:p-5 rounded-2xl border-2 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4 transition-all ${
+              stampOfferActive
+                ? 'bg-gradient-to-r from-amber-50 via-yellow-50 to-orange-50 border-amber-300'
+                : 'bg-gray-50 border-gray-300'
+            }`}>
+              <div className="flex items-start gap-3">
+                <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-black text-xl shadow-xs shrink-0 ${
+                  stampOfferActive ? 'bg-amber-500 text-white' : 'bg-gray-300 text-gray-600'
+                }`}>
+                  🎖️
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="font-extrabold text-sm text-gray-900">
+                      10-Stamp Surprise Gift Loyalty Offer (₹{stampMinOrder}+ = 1 Stamp)
+                    </h4>
+                    <span className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border ${
+                      stampOfferActive
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-rose-100 text-rose-800 border-rose-300'
+                    }`}>
+                      {stampOfferActive ? '● OFFER RUNNING LIVE' : '○ OFFER STOPPED'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-600 mt-1">
+                    {stampOfferActive
+                      ? `Customers earn 1 Stamp per ₹${stampMinOrder}+ order. Once a customer reaches ${stampTargetCount} stamps and wins their Surprise Gift, their stamp card automatically stops at ${stampTargetCount}/${stampTargetCount}.`
+                      : 'Stamp Offer is currently STOPPED. All stamp banners and new stamp collection are hidden on the customer website until you start it again.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleToggleStampOfferActive}
+                  disabled={isSavingCashbackSettings}
+                  className={`px-4 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 shadow-sm cursor-pointer disabled:opacity-50 ${
+                    stampOfferActive
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                >
+                  <span>{stampOfferActive ? '🛑 Stop Stamp Offer' : '▶️ Start Stamp Offer'}</span>
                 </button>
               </div>
             </div>

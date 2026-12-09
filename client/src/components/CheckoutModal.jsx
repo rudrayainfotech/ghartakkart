@@ -58,6 +58,7 @@ export default function CheckoutModal() {
     setIsLocationModalOpen,
     customerUser,
     setCustomerUser,
+    customerStampStatus,
     orders,
     setOrders,
     products,
@@ -295,17 +296,14 @@ export default function CheckoutModal() {
             ...existingAddresses
           ];
 
-      // Stamp Loyalty Logic: If order >= 250, award 1 stamp. 10 stamps = 1 surprise gift!
+      // Stamp Loyalty Logic: only award stamps if Stamp Offer is Active AND customer hasn't already won their gift
+      const stampTarget = Math.max(1, Number(settings?.stamp_target_count ?? 10) || 10);
       const currentStamps = Number(prev?.stamps || 0);
       const currentGifts = Number(prev?.surpriseGifts || 0);
-      const earnsStamp = (Number(newOrder.total) || 0) >= 250;
-      let nextStamps = currentStamps + (earnsStamp ? 1 : 0);
-      let nextGifts = currentGifts;
-
-      if (nextStamps >= 10) {
-        nextGifts += Math.floor(nextStamps / 10);
-        nextStamps = nextStamps % 10;
-      }
+      const alreadyWon = currentGifts > 0 || currentStamps >= stampTarget;
+      const earnsStamp = Boolean(newOrder.earned_stamp) && !alreadyWon;
+      let nextStamps = alreadyWon ? stampTarget : Math.min(stampTarget, currentStamps + (earnsStamp ? 1 : 0));
+      let nextGifts = (alreadyWon || nextStamps >= stampTarget) ? 1 : 0;
 
       return {
         ...prev,
@@ -622,6 +620,13 @@ export default function CheckoutModal() {
       }
     }
 
+    const isStampOfferActive = settings?.stamp_offer_active !== false;
+    const stampMinOrder = Math.max(1, Number(settings?.stamp_min_order ?? 250) || 250);
+    const stampTarget = Math.max(1, Number(settings?.stamp_target_count ?? 10) || 10);
+    const hasAlreadyWonGift = Boolean(customerStampStatus?.hasWonGift);
+    const earnsStampNow = isStampOfferActive && !hasAlreadyWonGift && billingAmount >= stampMinOrder;
+    const winsGiftNow = earnsStampNow && ((customerStampStatus?.activeStamps || 0) + 1 >= stampTarget);
+
     const orderPayload = {
       id: generatedOrderId,
       customer_name: (customerName || '').trim() || 'Valued Customer',
@@ -668,8 +673,8 @@ export default function CheckoutModal() {
       original_total: grandTotal,
       coupon_code: appliedCoupon ? appliedCoupon.code : null,
       milestone_gift: verifiedMilestoneGift,
-      earned_stamp: grandTotal >= 250,
-      surprise_gift_awarded: (Number(customerUser?.stamps || 0) + (grandTotal >= 250 ? 1 : 0)) >= 10,
+      earned_stamp: earnsStampNow,
+      surprise_gift_awarded: winsGiftNow,
       scratch_card: earnsScratchCard ? {
         id: `sc-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
         amount: scratchCashbackAmount,
@@ -693,7 +698,7 @@ export default function CheckoutModal() {
             ? `Order placed! 🎁 ₹${scratchCashbackAmount} (${cashbackPct}% Cashback) Scratch Card unlocked!`
             : chosenMilestoneGiftItem
             ? `Order placed! Free Gift selected: ${chosenMilestoneGiftItem.name} (${chosenMilestoneGiftItem.unit})`
-            : grandTotal >= 250
+            : earnsStampNow
             ? 'Order placed! +1 Loyalty Stamp awarded 🌟'
             : 'Order successfully placed.'
         }
@@ -815,6 +820,13 @@ export default function CheckoutModal() {
       }
     }
 
+    const isStampOfferActive = settings?.stamp_offer_active !== false;
+    const stampMinOrder = Math.max(1, Number(settings?.stamp_min_order ?? 250) || 250);
+    const stampTarget = Math.max(1, Number(settings?.stamp_target_count ?? 10) || 10);
+    const hasAlreadyWonGift = Boolean(customerStampStatus?.hasWonGift);
+    const earnsStampNow = isStampOfferActive && !hasAlreadyWonGift && billingAmount >= stampMinOrder;
+    const winsGiftNow = earnsStampNow && ((customerStampStatus?.activeStamps || 0) + 1 >= stampTarget);
+
     const orderPayload = {
       id: generatedOrderId,
       customer_name: (customerName || '').trim() || 'Valued Customer',
@@ -863,6 +875,8 @@ export default function CheckoutModal() {
       original_total: grandTotal,
       coupon_code: appliedCoupon ? appliedCoupon.code : null,
       milestone_gift: verifiedMilestoneGift,
+      earned_stamp: earnsStampNow,
+      surprise_gift_awarded: winsGiftNow,
       scratch_card: earnsScratchCard ? {
         id: `sc-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
         amount: scratchCashbackAmount,
@@ -1767,8 +1781,9 @@ export default function CheckoutModal() {
               )}
 
               {/* Loyalty Stamp Reward Banner */}
+              {settings?.stamp_offer_active !== false && !customerStampStatus?.hasWonGift && (
               <div className={`p-3.5 rounded-2xl border flex items-center gap-3 transition-all ${
-                grandTotal >= 250
+                grandTotal >= (customerStampStatus?.stampMinOrder || 250)
                   ? 'bg-amber-50/80 border-amber-300 text-amber-900'
                   : 'bg-gray-50 border-gray-200 text-gray-600'
               }`}>
@@ -1780,19 +1795,20 @@ export default function CheckoutModal() {
                     <span className="font-extrabold uppercase tracking-wider text-[11px] text-amber-800">
                       Loyalty Stamp Reward Program
                     </span>
-                    {grandTotal >= 250 && (
+                    {grandTotal >= (customerStampStatus?.stampMinOrder || 250) && (
                       <span className="bg-amber-200/80 text-amber-950 font-black text-[10px] px-2 py-0.5 rounded-full">
                         +1 Stamp Unlocked!
                       </span>
                     )}
                   </div>
                   <p className="text-[11px] mt-0.5 leading-normal">
-                    {grandTotal >= 250
-                      ? 'Awesome! This order qualifies for 1 Stamp. Collect 10 stamps to get a Surprise Gift delivered to your doorstep! 🎁'
-                      : `Add ₹${(250 - grandTotal).toFixed(0)} more to earn 1 Stamp! Collect 10 stamps for a FREE Surprise Gift at home.`}
+                    {grandTotal >= (customerStampStatus?.stampMinOrder || 250)
+                      ? `Awesome! This order qualifies for 1 Stamp. Collect ${customerStampStatus?.stampTargetCount || 10} stamps to get a Surprise Gift delivered to your doorstep! 🎁`
+                      : `Add ₹${((customerStampStatus?.stampMinOrder || 250) - grandTotal).toFixed(0)} more to earn 1 Stamp! Collect ${customerStampStatus?.stampTargetCount || 10} stamps for a FREE Surprise Gift at home.`}
                   </p>
                 </div>
               </div>
+              )}
 
               {/* Payment Error Alert */}
               {paymentError && (

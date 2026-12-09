@@ -28,6 +28,9 @@ const DEFAULT_SETTINGS = {
   cashback_percentage: 1,
   cashback_min_order: 500,
   cashback_max_per_order: 50,
+  stamp_offer_active: true,
+  stamp_min_order: 250,
+  stamp_target_count: 10,
   wallet_redemption_active: true,
   wallet_max_use_percent: 100,
   wallet_max_use_amount: 0,
@@ -1059,6 +1062,15 @@ export function StoreProvider({ children }) {
     }
   });
 
+  const [giftFulfillments, setGiftFulfillments] = useState(() => {
+    try {
+      const saved = localStorage.getItem('gk_gift_fulfillments');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
   const [vendors, setVendors] = useState(() => {
     try {
       const saved = localStorage.getItem('gk_vendors');
@@ -1829,7 +1841,7 @@ export function StoreProvider({ children }) {
       // Pure Supabase Data Fetch
       if (isSupabaseConfigured) {
         try {
-          const [sbOrders, sbInbox, sbSettings, sbProducts, sbCategories, sbOffers, sbMilestones, sbBlocked, sbWallets] = await Promise.all([
+          const [sbOrders, sbInbox, sbSettings, sbProducts, sbCategories, sbOffers, sbMilestones, sbBlocked, sbWallets, sbGiftFulfillments] = await Promise.all([
             fetchNodeFromSupabase('orders'),
             fetchNodeFromSupabase('orders_inbox'),
             fetchNodeFromSupabase('settings'),
@@ -1838,7 +1850,8 @@ export function StoreProvider({ children }) {
             fetchNodeFromSupabase('offers'),
             fetchNodeFromSupabase('milestone_gifts'),
             fetchNodeFromSupabase('blocked_customers'),
-            fetchNodeFromSupabase('wallets')
+            fetchNodeFromSupabase('wallets'),
+            fetchNodeFromSupabase('gift_fulfillments')
           ]);
 
           const combinedOrders = combineOrdersAndInbox(sbOrders, sbInbox);
@@ -1863,6 +1876,10 @@ export function StoreProvider({ children }) {
           if (sbMilestones !== undefined && sbMilestones !== null) applyRemoteMilestones(sbMilestones);
           if (sbBlocked && typeof sbBlocked === 'object') setBlockedCustomers(sbBlocked);
           if (sbWallets && typeof sbWallets === 'object') setWallets(sbWallets);
+          if (sbGiftFulfillments && typeof sbGiftFulfillments === 'object') {
+            setGiftFulfillments(sbGiftFulfillments);
+            try { localStorage.setItem('gk_gift_fulfillments', JSON.stringify(sbGiftFulfillments)); } catch {}
+          }
         } catch (sbErr) {
           console.warn('[Supabase Core Loader] error:', sbErr);
         }
@@ -1980,6 +1997,9 @@ export function StoreProvider({ children }) {
             setWallets(data);
           } else if (key === 'blocked_customers' && data) {
             setBlockedCustomers(data);
+          } else if (key === 'gift_fulfillments' && data && typeof data === 'object') {
+            setGiftFulfillments(data);
+            try { localStorage.setItem('gk_gift_fulfillments', JSON.stringify(data)); } catch {}
           }
         },
         (event, payload) => {
@@ -2944,18 +2964,27 @@ export function StoreProvider({ children }) {
     setAdminMode(false);
   };
 
-  // Compute live customer stamp progress from valid (non-cancelled) qualifying orders (>= Rs 250)
+  // Compute live customer stamp progress from valid (non-cancelled) qualifying orders
+  // Stops at target (10 stamps / 1 gift) once the customer wins the gift, and respects Admin Start/Stop toggle
   const customerStampStatus = React.useMemo(() => {
+    const isStampOfferActive = settings?.stamp_offer_active !== false;
+    const stampMinOrder = Math.max(1, Number(settings?.stamp_min_order ?? 250) || 250);
+    const stampTargetCount = Math.max(1, Number(settings?.stamp_target_count ?? 10) || 10);
     const cleanPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
 
     if (!customerUser?.isLoggedIn || !cleanPhone || cleanPhone.length !== 10) {
       return {
+        isStampOfferActive,
+        stampMinOrder,
+        stampTargetCount,
         totalStampsEarned: 0,
         activeStamps: 0,
         surpriseGifts: 0,
-        stampsRemaining: 10,
-        cartEarnsStamp: grandTotal >= 250,
-        cartShortfallForStamp: Math.max(0, 250 - grandTotal)
+        hasWonGift: false,
+        isGiftFulfilled: false,
+        stampsRemaining: stampTargetCount,
+        cartEarnsStamp: isStampOfferActive && grandTotal >= stampMinOrder,
+        cartShortfallForStamp: Math.max(0, stampMinOrder - grandTotal)
       };
     }
 
@@ -2969,35 +2998,45 @@ export function StoreProvider({ children }) {
     // Valid qualifying orders must NOT be Cancelled or Rejected
     const matchingQualifyingOrders = customerOrders.filter(o => {
       if (o.order_status === 'Cancelled' || o.order_status === 'Rejected') return false;
-      return (Number(o.total) || 0) >= 250 || o.earned_stamp;
+      return (Number(o.total) || 0) >= stampMinOrder || o.earned_stamp;
     });
 
-    // If customer has orders in history, their earned stamps strictly equal valid qualifying orders.
-    // Otherwise fallback to profile stamps if profile exists without order records.
-    const totalStampsEarned = customerOrders.length > 0
+    const isGiftFulfilled = Boolean(giftFulfillments?.[cleanPhone]?.fulfilled);
+    const rawEarned = customerOrders.length > 0
       ? matchingQualifyingOrders.length
-      : Math.max(0, (Number(customerUser?.surpriseGifts) || 0) * 10 + (Number(customerUser?.stamps) || 0));
+      : Math.max(0, (Number(customerUser?.surpriseGifts) || 0) * stampTargetCount + (Number(customerUser?.stamps) || 0));
 
-    const activeStamps = totalStampsEarned % 10;
-    const surpriseGifts = Math.floor(totalStampsEarned / 10);
-    const stampsRemaining = 10 - activeStamps;
-    const cartEarnsStamp = grandTotal >= 250;
-    const cartShortfallForStamp = Math.max(0, 250 - grandTotal);
+    // Once customer reaches target stamps (10) or has gift fulfilled, they win the gift and stamp collection STOPS
+    const hasWonGift = rawEarned >= stampTargetCount || isGiftFulfilled;
+    const totalStampsEarned = hasWonGift ? stampTargetCount : Math.min(stampTargetCount, rawEarned);
+    const activeStamps = totalStampsEarned;
+    const surpriseGifts = hasWonGift ? 1 : 0;
+    const stampsRemaining = hasWonGift ? 0 : Math.max(0, stampTargetCount - activeStamps);
+    const cartEarnsStamp = isStampOfferActive && !hasWonGift && grandTotal >= stampMinOrder;
+    const cartShortfallForStamp = Math.max(0, stampMinOrder - grandTotal);
 
     return {
+      isStampOfferActive,
+      stampMinOrder,
+      stampTargetCount,
       totalStampsEarned,
       activeStamps,
       surpriseGifts,
+      hasWonGift,
+      isGiftFulfilled,
       stampsRemaining,
       cartEarnsStamp,
       cartShortfallForStamp
     };
-  }, [orders, customerUser, grandTotal]);
+  }, [orders, customerUser, grandTotal, settings?.stamp_offer_active, settings?.stamp_min_order, settings?.stamp_target_count, giftFulfillments]);
 
-  // Auto-sync customerUser.stamps when orders change (e.g. order cancelled or deleted)
+  // Auto-sync customerUser.stamps when orders change (capped/stopped once gift is won)
   useEffect(() => {
     const cleanPhone = String(customerUser?.phone || '').replace(/\D/g, '').slice(-10);
     if (!customerUser?.isLoggedIn || !cleanPhone || cleanPhone.length !== 10) return;
+
+    const stampMinOrder = Math.max(1, Number(settings?.stamp_min_order ?? 250) || 250);
+    const stampTargetCount = Math.max(1, Number(settings?.stamp_target_count ?? 10) || 10);
 
     const customerOrders = (orders || []).filter(o => {
       if (!o) return false;
@@ -3008,11 +3047,12 @@ export function StoreProvider({ children }) {
     if (customerOrders.length > 0) {
       const validQualifying = customerOrders.filter(o => {
         if (o.order_status === 'Cancelled' || o.order_status === 'Rejected') return false;
-        return (Number(o.total) || 0) >= 250 || o.earned_stamp;
+        return (Number(o.total) || 0) >= stampMinOrder || o.earned_stamp;
       });
       const validTotal = validQualifying.length;
-      const validActive = validTotal % 10;
-      const validGifts = Math.floor(validTotal / 10);
+      const hasWon = validTotal >= stampTargetCount || Boolean(giftFulfillments?.[cleanPhone]?.fulfilled);
+      const validActive = hasWon ? stampTargetCount : validTotal;
+      const validGifts = hasWon ? 1 : 0;
 
       if (customerUser && (customerUser.stamps !== validActive || customerUser.surpriseGifts !== validGifts)) {
         setCustomerUser(prev => {
@@ -3027,7 +3067,7 @@ export function StoreProvider({ children }) {
         });
       }
     }
-  }, [orders, customerUser?.phone]);
+  }, [orders, customerUser?.phone, settings?.stamp_min_order, settings?.stamp_target_count, giftFulfillments]);
 
   const openCustomerStampCard = () => {
     if (customerUser?.isLoggedIn) {
@@ -3462,6 +3502,10 @@ export function StoreProvider({ children }) {
         customerWalletBalance,
         claimOrderScratchCard,
         revokeOrderCashback,
+
+        // Surprise Gift Fulfillments
+        giftFulfillments,
+        setGiftFulfillments,
 
         // Blocked Customers Protection
         blockedCustomers,

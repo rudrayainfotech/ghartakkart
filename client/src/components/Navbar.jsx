@@ -59,13 +59,15 @@ export default function Navbar() {
       {/* Top Banner for delivery radius & operating status */}
       <div className="bg-gradient-to-r from-brand-700 via-brand-600 to-accent-600 text-white text-[11px] sm:text-xs py-1.5 px-4 font-medium flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 overflow-hidden whitespace-nowrap">
+          {settings?.stamp_offer_active !== false && !customerStampStatus?.hasWonGift && (
           <button
             type="button"
             onClick={openCustomerStampCard}
             className="bg-yellow-300 hover:bg-yellow-200 text-amber-950 px-2.5 py-0.5 rounded-full text-[10px] font-black tracking-wide uppercase shadow-sm flex items-center gap-1 shrink-0 cursor-pointer transition-all"
           >
-            <span>🎖️ Stamp Offer: ₹250+ = 1⭐ (10⭐ = Free Gift 🎁)</span>
+            <span>🎖️ Stamp Offer: ₹{customerStampStatus?.stampMinOrder || 250}+ = 1⭐ ({customerStampStatus?.stampTargetCount || 10}⭐ = Free Gift 🎁)</span>
           </button>
+          )}
           <span className="truncate hidden sm:inline">
             🚀 Fresh groceries, vegetables, fast food & fruits delivered within 0 to {settings?.max_radius_km || 10} km!
           </span>
@@ -269,17 +271,17 @@ export default function Navbar() {
             </a>
           )}
           {/* Stamp Loyalty Offer Button */}
-          {!adminMode && (
+          {!adminMode && settings?.stamp_offer_active !== false && (
             <button
               type="button"
               onClick={openCustomerStampCard}
               className="flex items-center gap-1 px-1.5 py-1 sm:px-2.5 sm:py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-950 font-black text-[11px] sm:text-xs shadow-xs active:scale-95 transition-all cursor-pointer shrink-0"
-              title="Stamp Loyalty Offer: Order ₹250+ = 1 Stamp • 10 Stamps = Free Surprise Gift!"
+              title="Stamp Loyalty Offer: Collect stamps for a Free Surprise Gift!"
             >
               <span className="text-xs sm:text-sm">🎖️</span>
-              <span className="hidden md:inline font-bold">Stamps</span>
+              <span className="hidden md:inline font-bold">{customerStampStatus?.hasWonGift ? 'Gift Won' : 'Stamps'}</span>
               <span className="bg-amber-500 text-white text-[9px] sm:text-[10px] font-black px-1.5 py-0.2 rounded-full leading-none">
-                {activeStamps}/10
+                {customerStampStatus?.hasWonGift ? '🎁 10/10' : `${activeStamps}/${customerStampStatus?.stampTargetCount || 10}`}
               </span>
             </button>
           )}

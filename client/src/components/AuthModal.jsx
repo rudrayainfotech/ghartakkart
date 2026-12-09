@@ -36,7 +36,8 @@ export default function AuthModal() {
     wallets,
     customerWalletBalance,
     claimOrderScratchCard,
-    clearCart
+    clearCart,
+    settings
   } = useStore();
 
   const [activeTab, setActiveTab] = useState('orders'); // 'orders', 'stamps', 'addresses', 'profile'
@@ -212,7 +213,9 @@ export default function AuthModal() {
               {[
                 { id: 'orders', label: 'My Orders', count: customerOrders.length },
                 { id: 'wallet', label: 'My Wallet 👛', count: `₹${customerWalletBalance}` },
-                { id: 'stamps', label: 'Stamps & Gifts 🎁', count: `${liveActiveStamps}/10` },
+                ...((settings?.stamp_offer_active !== false || liveActiveStamps > 0 || liveSurpriseGifts > 0)
+                  ? [{ id: 'stamps', label: 'Stamps & Gifts 🎁', count: customerStampStatus?.hasWonGift ? '🎁 Won' : `${liveActiveStamps}/${customerStampStatus?.stampTargetCount || 10}` }]
+                  : []),
                 { id: 'addresses', label: 'Saved Addresses', count: customerUser?.addresses?.length || 0 },
                 { id: 'profile', label: 'Edit Profile' }
               ].map(tab => (
@@ -532,6 +535,12 @@ export default function AuthModal() {
               {/* TAB: STAMPS & SURPRISE GIFTS */}
               {activeTab === 'stamps' && (
                 <div className="space-y-5 animate-fadeIn">
+                  {settings?.stamp_offer_active === false && !customerStampStatus?.hasWonGift && (
+                    <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-xs text-rose-900 font-semibold">
+                      ⏸️ The Stamp Loyalty Offer is currently paused by store administration. Existing stamps are safely recorded.
+                    </div>
+                  )}
+
                   {/* Hero Stamp Pass Card */}
                   <div className="bg-gradient-to-br from-amber-500 via-amber-600 to-orange-600 rounded-3xl p-5 sm:p-6 text-white shadow-xl relative overflow-hidden">
                     <div className="relative z-10 space-y-3">
@@ -541,25 +550,33 @@ export default function AuthModal() {
                           <span>Loyalty Stamp Card</span>
                         </span>
                         <span className="text-xs font-bold text-amber-100">
-                          {10 - liveActiveStamps} stamps to next gift
+                          {customerStampStatus?.hasWonGift
+                            ? '🎉 Completed (Gift Won!)'
+                            : `${Math.max(0, (customerStampStatus?.stampTargetCount || 10) - liveActiveStamps)} stamps to next gift`}
                         </span>
                       </div>
 
                       <div>
                         <h4 className="text-xl sm:text-2xl font-black">
-                          Collect 10 Stamps = Free Surprise Gift 🎁
+                          {customerStampStatus?.hasWonGift
+                            ? '🎉 10/10 Stamps Complete — Surprise Gift Won! 🎁'
+                            : `Collect ${customerStampStatus?.stampTargetCount || 10} Stamps = Free Surprise Gift 🎁`}
                         </h4>
                         <p className="text-xs text-amber-100 font-medium mt-1">
-                          Every single order above ₹250 automatically gives you 1 Stamp. When your card reaches 10 stamps, we deliver a delightful surprise gift right to your home!
+                          {customerStampStatus?.hasWonGift
+                            ? (customerStampStatus?.isGiftFulfilled
+                              ? '✅ Your complimentary Surprise Gift has been dispatched! Your stamp reward cycle is complete.'
+                              : '🎁 You have unlocked your complimentary Surprise Gift! Stamp collection stops automatically once you win your gift.')
+                            : `Every single order above ₹${customerStampStatus?.stampMinOrder || 250} automatically gives you 1 Stamp. When your card reaches ${customerStampStatus?.stampTargetCount || 10} stamps, we deliver a delightful surprise gift right to your home!`}
                         </p>
                       </div>
 
                       {/* 10 Stamp Slot Grid */}
                       <div className="pt-2">
                         <div className="grid grid-cols-5 sm:grid-cols-10 gap-2">
-                          {Array.from({ length: 10 }).map((_, idx) => {
+                          {Array.from({ length: customerStampStatus?.stampTargetCount || 10 }).map((_, idx) => {
                             const isStamped = idx < liveActiveStamps;
-                            const is10th = idx === 9;
+                            const is10th = idx === (customerStampStatus?.stampTargetCount || 10) - 1;
                             return (
                               <div
                                 key={idx}
@@ -593,10 +610,10 @@ export default function AuthModal() {
                         Current Stamps
                       </span>
                       <span className="text-2xl font-black text-amber-900 mt-1 block">
-                        {liveActiveStamps} / 10
+                        {liveActiveStamps} / {customerStampStatus?.stampTargetCount || 10}
                       </span>
                       <p className="text-[11px] text-amber-700 mt-0.5">
-                        Active stamps collected
+                        {customerStampStatus?.hasWonGift ? 'Completed (Stopped after Gift Won)' : 'Active stamps collected'}
                       </p>
                     </div>
 

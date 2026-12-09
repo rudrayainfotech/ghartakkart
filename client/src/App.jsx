@@ -502,6 +502,7 @@ export default function App() {
           {/* Sleek, Aesthetic & Compact Loyalty Stamp & Zero Delivery Fee Banner */}
           <div className="max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 mt-2.5">
             <div className="rounded-2xl bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 p-2.5 sm:p-3.5 text-white shadow-md border border-amber-300/40 relative overflow-hidden space-y-2">
+              {settings?.stamp_offer_active !== false && (
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 sm:gap-3">
                 {/* Left: Headline & Key Highlights */}
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -514,16 +515,18 @@ export default function App() {
                         ⭐ Stamp Rewards
                       </span>
                       <span className="bg-white/20 backdrop-blur-xs text-white text-[9px] sm:text-[10px] font-extrabold px-2 py-0.5 rounded-full border border-white/25">
-                        {customerStampStatus?.activeStamps || 0}/10 Collected
+                        {customerStampStatus?.activeStamps || 0}/{customerStampStatus?.stampTargetCount || 10} Collected
                       </span>
-                      {(customerStampStatus?.surpriseGifts || 0) > 0 && (
+                      {customerStampStatus?.hasWonGift && (
                         <span className="bg-emerald-600 text-white text-[9px] font-black px-2 py-0.5 rounded-full shadow-xs">
-                          🎁 {customerStampStatus.surpriseGifts} Free Gift Ready!
+                          🎁 {customerStampStatus?.isGiftFulfilled ? 'Surprise Gift Delivered!' : 'Free Gift Won! (Completed)'}
                         </span>
                       )}
                     </div>
                     <h2 className="text-xs sm:text-sm font-black tracking-tight text-white leading-tight mt-0.5 truncate">
-                      Order ₹250+ = 1 Stamp ⭐ • 10 Stamps = Free Surprise Gift 🎁
+                      {customerStampStatus?.hasWonGift
+                        ? '🎉 Congratulations! You completed 10 stamps and won your Free Surprise Gift 🎁'
+                        : `Order ₹${customerStampStatus?.stampMinOrder || 250}+ = 1 Stamp ⭐ • ${customerStampStatus?.stampTargetCount || 10} Stamps = Free Surprise Gift 🎁`}
                     </h2>
                   </div>
                 </div>
@@ -531,11 +534,11 @@ export default function App() {
                 {/* Right: 10-Stamp Micro-Slots & Compact CTA */}
                 <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
                   <div className="flex items-center gap-1 bg-black/20 backdrop-blur-xs px-2 py-1 rounded-xl border border-white/20">
-                    {Array.from({ length: 10 }).map((_, idx) => {
+                    {Array.from({ length: customerStampStatus?.stampTargetCount || 10 }).map((_, idx) => {
                       const activeStamps = customerStampStatus?.activeStamps || 0;
                       const isStamped = idx < activeStamps;
                       const isNextInCart = idx === activeStamps && customerStampStatus?.cartEarnsStamp;
-                      const is10th = idx === 9;
+                      const is10th = idx === (customerStampStatus?.stampTargetCount || 10) - 1;
                       return (
                         <button
                           key={idx}
@@ -569,18 +572,21 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              )}
 
               {/* Zero Delivery Fee Micro-Strip & 1% Cashback Promo */}
-              <div className="pt-2 border-t border-white/20 flex flex-wrap items-center justify-between gap-1.5 text-[10px] sm:text-[11px]">
+              <div className={`${settings?.stamp_offer_active !== false ? 'pt-2 border-t border-white/20' : ''} flex flex-wrap items-center justify-between gap-1.5 text-[10px] sm:text-[11px]`}>
                 <div className="flex flex-wrap items-center gap-1.5 font-bold text-white min-w-0">
                   <span className="bg-emerald-600 text-white font-black text-[8px] sm:text-[9px] uppercase px-1.5 py-0.5 rounded-md flex items-center gap-1 shadow-2xs">
                     <Truck className="w-3 h-3" />
                     <span>₹0 Delivery</span>
                   </span>
-                  <span className="bg-amber-300 text-amber-950 font-black text-[8px] sm:text-[9px] uppercase px-1.5 py-0.5 rounded-md flex items-center gap-1 shadow-2xs">
-                    <Sparkles className="w-3 h-3 text-amber-800" />
-                    <span>Shop ₹500+ = 1% Instant Cashback Scratch Card</span>
-                  </span>
+                  {settings?.cashback_active !== false && (
+                    <span className="bg-amber-300 text-amber-950 font-black text-[8px] sm:text-[9px] uppercase px-1.5 py-0.5 rounded-md flex items-center gap-1 shadow-2xs">
+                      <Sparkles className="w-3 h-3 text-amber-800" />
+                      <span>Shop ₹{settings?.cashback_min_order ?? 500}+ = {settings?.cashback_percentage ?? 1}% Instant Cashback Scratch Card</span>
+                    </span>
+                  )}
                   <span className="truncate">
                     {isZeroDeliveryFee
                       ? `🎉 ₹0 Free Delivery Unlocked (${userLocation.distance_km} km)!`

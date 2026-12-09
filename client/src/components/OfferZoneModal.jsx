@@ -31,7 +31,8 @@ export default function OfferZoneModal() {
     setSelectedCategory,
     categories,
     setIsCartOpen,
-    customerStampStatus
+    customerStampStatus,
+    settings
   } = useStore();
 
   const [copiedCode, setCopiedCode] = useState(null);
@@ -45,11 +46,15 @@ export default function OfferZoneModal() {
 
   if (!isOfferZoneOpen) return null;
 
+  const isStampOfferActive = settings?.stamp_offer_active !== false;
   const activeStamps = customerStampStatus?.activeStamps || 0;
   const surpriseGifts = customerStampStatus?.surpriseGifts || 0;
-  const stampsRemaining = customerStampStatus?.stampsRemaining ?? 10;
+  const hasWonGift = Boolean(customerStampStatus?.hasWonGift);
+  const stampTargetCount = customerStampStatus?.stampTargetCount || 10;
+  const stampMinOrder = customerStampStatus?.stampMinOrder || 250;
+  const stampsRemaining = customerStampStatus?.stampsRemaining ?? stampTargetCount;
   const cartEarnsStamp = customerStampStatus?.cartEarnsStamp || false;
-  const cartShortfallForStamp = customerStampStatus?.cartShortfallForStamp ?? 250;
+  const cartShortfallForStamp = customerStampStatus?.cartShortfallForStamp ?? stampMinOrder;
 
   // Filter only active / live offers
   const activeOffers = (offers || []).filter(o => o.active !== false);
@@ -153,6 +158,7 @@ export default function OfferZoneModal() {
           >
             All Offers ({activeOffers.length + activeMilestones.length})
           </button>
+          {isStampOfferActive && (
           <button
             type="button"
             onClick={() => setSelectedOfferFilter('stamp_offer')}
@@ -162,8 +168,9 @@ export default function OfferZoneModal() {
                 : 'bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-300'
             }`}
           >
-            <span>🎖️ Stamp Offer ({activeStamps}/10 ⭐)</span>
+            <span>🎖️ Stamp Offer ({activeStamps}/{stampTargetCount} ⭐)</span>
           </button>
+          )}
           {activeMilestones.length > 0 && (
             <button
               type="button"
@@ -202,7 +209,7 @@ export default function OfferZoneModal() {
           {/* ============================================================== */}
           {/* HIGHLIGHTED STAMP LOYALTY OFFER CARD (₹250+ = 1 Stamp, 10 = Gift) */}
           {/* ============================================================== */}
-          {(selectedOfferFilter === 'all' || selectedOfferFilter === 'stamp_offer') && (
+          {isStampOfferActive && (selectedOfferFilter === 'all' || selectedOfferFilter === 'stamp_offer') && (
             <div className="rounded-3xl bg-gradient-to-br from-amber-500 via-orange-500 to-amber-700 p-4 sm:p-5 text-white shadow-xl border-2 border-amber-300 relative overflow-hidden space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-white/20 pb-3">
                 <div className="flex items-start sm:items-center gap-3">
@@ -215,14 +222,18 @@ export default function OfferZoneModal() {
                         ⭐ Highlight Loyalty Offer
                       </span>
                       <span className="bg-white/20 text-white text-[10px] font-extrabold px-2.5 py-0.5 rounded-full">
-                        {stampsRemaining} Stamps to Free Surprise Gift 🎁
+                        {hasWonGift ? '🎉 Gift Won! (10/10 Completed)' : `${stampsRemaining} Stamps to Free Surprise Gift 🎁`}
                       </span>
                     </div>
                     <h4 className="font-black text-base sm:text-lg text-white mt-1">
-                      Order ₹250+ = 1 Stamp ⭐ • Collect 10 Stamps = FREE Surprise Gift 🎁
+                      {hasWonGift
+                        ? '🎉 Congratulations! You Won Your 10-Stamp Surprise Gift 🎁'
+                        : `Order ₹${stampMinOrder}+ = 1 Stamp ⭐ • Collect ${stampTargetCount} Stamps = FREE Surprise Gift 🎁`}
                     </h4>
                     <p className="text-xs text-amber-100 font-medium mt-0.5">
-                      Every order of ₹250 or above automatically earns 1 Loyalty Stamp! Complete 10 stamps to get a special Surprise Gift delivered free to your home.
+                      {hasWonGift
+                        ? 'Your 10-stamp reward card is complete! Stamp collection automatically stops after winning your surprise gift.'
+                        : `Every order of ₹${stampMinOrder} or above automatically earns 1 Loyalty Stamp! Complete ${stampTargetCount} stamps to get a special Surprise Gift delivered free to your home.`}
                     </p>
                   </div>
                 </div>
@@ -233,14 +244,14 @@ export default function OfferZoneModal() {
                 <div className="flex items-center justify-between text-xs font-extrabold">
                   <span className="text-amber-100">Your Live Stamp Card Progress:</span>
                   <span className="bg-white text-amber-800 px-2.5 py-0.5 rounded-full font-black text-xs shadow-xs">
-                    {activeStamps} / 10 Stamps {surpriseGifts > 0 ? `• 🎁 ${surpriseGifts} Gift Earned!` : ''}
+                    {activeStamps} / {stampTargetCount} Stamps {surpriseGifts > 0 ? '• 🎁 Gift Won (Completed)' : ''}
                   </span>
                 </div>
                 <div className="grid grid-cols-5 sm:grid-cols-10 gap-2">
-                  {Array.from({ length: 10 }).map((_, idx) => {
+                  {Array.from({ length: stampTargetCount }).map((_, idx) => {
                     const isStamped = idx < activeStamps;
                     const isNextInCart = idx === activeStamps && cartEarnsStamp;
-                    const is10th = idx === 9;
+                    const is10th = idx === stampTargetCount - 1;
                     return (
                       <div
                         key={idx}
@@ -272,7 +283,11 @@ export default function OfferZoneModal() {
               {/* Bottom Status & Action Bar */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
                 <div className="text-xs font-bold text-white flex items-center gap-2">
-                  {cartEarnsStamp ? (
+                  {hasWonGift ? (
+                    <span className="bg-emerald-600 text-white px-3 py-1.5 rounded-xl font-black shadow-sm">
+                      🎁 You have already won your 10-Stamp Surprise Gift! (Offer Completed)
+                    </span>
+                  ) : cartEarnsStamp ? (
                     <span className="bg-emerald-600 text-white px-3 py-1.5 rounded-xl font-black shadow-sm">
                       🎉 Awesome! Your current cart (₹{grandTotal}) unlocks +1 Stamp ⭐!
                     </span>
