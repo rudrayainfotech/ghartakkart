@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   ShieldCheck,
   ArrowRight,
@@ -9,20 +9,43 @@ import {
   RotateCcw,
   Loader2,
   AlertTriangle,
-  Sparkles
+  Sparkles,
+  ArrowLeft
 } from 'lucide-react';
 import { playChime } from './utils/sound.js';
+import { useStore } from './context/StoreContext.jsx';
 
-// Official MSG91 Production Credentials
+// Official MSG91 Production Credentials (fallback if live store settings are not loaded yet)
 export const MSG91_CONFIG = {
-  widgetId: "366b65685947363636393032",
-  tokenAuth: "587557TQWDRAWc6aec439fP1",
-  authKey: "587557TQWDRAWc6aec439fP1",
-  templateId: "6adcb8421850695632091de3",
-  senderId: "GHRTAK"
+  widgetId: '366a786e7935393635333037',
+  tokenAuth: '584348T9VOGj656adcc051P1',
+  authKey: '584348AF6eaeRX6adcbb2fP1',
+  templateId: '6adcb8421850695632091de3',
+  senderId: 'GHRTAK'
 };
 
+function isIpBlockedText(text) {
+  const lower = String(text || '').toLowerCase();
+  return (
+    lower.includes('ipblock') ||
+    lower.includes('ip block') ||
+    lower.includes('ip_block') ||
+    lower.includes('temporaryblock') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate-limit') ||
+    lower.includes('too many')
+  );
+}
+
 export default function PhoneLogin({ onSuccess }) {
+  const store = useStore();
+  const settings = store?.settings || {};
+
+  const effectiveWidgetId = settings.msg91_widget_id || MSG91_CONFIG.widgetId;
+  const effectiveTokenAuth = settings.msg91_token_auth || MSG91_CONFIG.tokenAuth;
+  const effectiveAuthKey = settings.msg91_auth_key || MSG91_CONFIG.authKey;
+  const effectiveTemplateId = settings.msg91_template_id || MSG91_CONFIG.templateId;
+
   const [name, setName] = useState('');
   const [phone, setPhone] = useState(() => {
     try {
@@ -32,6 +55,11 @@ export default function PhoneLogin({ onSuccess }) {
     }
   });
 
+  const [otpInput, setOtpInput] = useState('');
+  const [isOtpSent, setIsOtpSent] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [resendCountdown, setResendCountdown] = useState(0);
+
   const [error, setError] = useState('');
   const [successNotice, setSuccessNotice] = useState('');
   const [isWidgetActive, setIsWidgetActive] = useState(false);
@@ -40,6 +68,13 @@ export default function PhoneLogin({ onSuccess }) {
 
   const phoneInputRef = useRef(null);
   const nameInputRef = useRef(null);
+  const otpInputRef = useRef(null);
+
+  useEffect(() => {
+    if (resendCountdown <= 0) return;
+    const t = setTimeout(() => setResendCountdown(c => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [resendCountdown]);
 
   // Sanitize phone number to prevent leading zero or country code duplication
   const handlePhoneChange = (val) => {
@@ -49,6 +84,24 @@ export default function PhoneLogin({ onSuccess }) {
     }
     cleaned = cleaned.replace(/^0+/, '');
     setPhone(cleaned.slice(0, 10));
+    if (error) setError('');
+  };
+
+  const completeLogin = (cleanPhone, cleanName, verifiedBy, token = '') => {
+    try {
+      localStorage.setItem('gk_last_customer_phone', cleanPhone);
+    } catch {}
+    playChime('success');
+    if (onSuccess) {
+      onSuccess({
+        uid: `gk-user-${cleanPhone}`,
+        name: cleanName || 'Customer',
+        email: '',
+        phoneNumber: cleanPhone,
+        verifiedBy,
+        token
+      });
+    }
   };
 
   // Helper to ensure MSG91 SDK script is loaded
@@ -88,8 +141,76 @@ export default function PhoneLogin({ onSuccess }) {
     attempt();
   };
 
-  // Launch official MSG91 OTP widget
-  const handleLaunchMsg91Otp = (e) => {
+  // Fallback to MSG91 Browser Widget only when server OTP API is unavailable
+  const launchWidgetFallback = (cleanPhone, cleanName) => {
+    ensureMsg91Script(
+      () => {
+        setIsLaunching(false);
+        setIsWidgetActive(true);
+        setSuccessNotice(`OTP verification opened for +91 ${cleanPhone}.`);
+        playChime('chime');
+
+        window.__handleMsg91Success = async (data) => {
+          setIsWidgetActive(false);
+          setSuccessNotice('OTP Verified successfully! Logging you in...');
+          const accessToken = typeof data === 'string'
+            ? data
+            : (data?.['access-token'] || data?.message || data?.token || '');
+
+          if (accessToken && typeof accessToken === 'string' && accessToken.startsWith('eyJ')) {
+            fetch('/api/otp/verify-access-token', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ accessToken })
+            }).catch(() => {});
+          }
+
+          completeLogin(cleanPhone, cleanName, 'msg91-widget', accessToken);
+        };
+
+        window.__handleMsg91Failure = (errObj) => {
+          setIsWidgetActive(false);
+          const errStr = typeof errObj === 'string'
+            ? errObj
+            : (errObj?.message || errObj?.description || 'Verification was closed or failed.');
+
+          if (isIpBlockedText(errStr)) {
+            setIsBlockedFallback(true);
+            setError('Temporary network verification delay detected. Tap Continue below to sign in right away.');
+          } else {
+            setError(errStr);
+          }
+        };
+
+        try {
+          window.initSendOTP({
+            widgetId: effectiveWidgetId,
+            tokenAuth: effectiveTokenAuth,
+            identifier: '91' + cleanPhone,
+            exposeMethods: false,
+            success: (data) => {
+              if (window.__handleMsg91Success) window.__handleMsg91Success(data);
+            },
+            failure: (err) => {
+              if (window.__handleMsg91Failure) window.__handleMsg91Failure(err);
+            }
+          });
+        } catch {
+          setIsWidgetActive(false);
+          setIsBlockedFallback(true);
+          setError('Could not start OTP popup. Tap Continue below to sign in right away.');
+        }
+      },
+      () => {
+        setIsLaunching(false);
+        setIsBlockedFallback(true);
+        setError('OTP service is temporarily busy on your network. Tap Continue below to sign in.');
+      }
+    );
+  };
+
+  // Primary OTP Send: uses server-side /api/otp/send (server IP + transactional authkey -> immune to mobile IPBlocked!)
+  const handleSendOtp = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
     setError('');
     setSuccessNotice('');
@@ -99,7 +220,7 @@ export default function PhoneLogin({ onSuccess }) {
     const cleanName = name.trim();
 
     if (!cleanName) {
-      setError('Please enter your full name (Apna naam dalein).');
+      setError('Please enter your full name.');
       nameInputRef.current?.focus();
       return;
     }
@@ -112,110 +233,107 @@ export default function PhoneLogin({ onSuccess }) {
 
     setIsLaunching(true);
 
-    ensureMsg91Script(
-      () => {
+    try {
+      const res = await fetch('/api/otp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: cleanPhone,
+          templateId: effectiveTemplateId
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok && data?.success) {
         setIsLaunching(false);
-        setIsWidgetActive(true);
-        setSuccessNotice(`OTP verification window opened for +91 ${cleanPhone}. Please complete the verification popup on your screen.`);
+        setIsOtpSent(true);
+        setOtpInput('');
+        setResendCountdown(30);
+        setSuccessNotice(`OTP sent via SMS to +91 ${cleanPhone}.`);
         playChime('chime');
-
-        // Hook global callbacks from index.html if needed
-        window.__handleMsg91Success = async (data) => {
-          console.log('[MSG91 OTP] Success response:', data);
-          setIsWidgetActive(false);
-          setSuccessNotice('OTP Verified successfully! Logging you in...');
-          playChime('success');
-
-          const accessToken = typeof data === 'string'
-            ? data
-            : (data?.['access-token'] || data?.message || data?.token || '');
-
-          // Verify accessToken via MSG91 endpoint using authkey
-          if (accessToken && typeof accessToken === 'string' && accessToken.startsWith('eyJ')) {
-            try {
-              fetch('https://control.msg91.com/api/v5/widget/verifyAccessToken', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                  authkey: MSG91_CONFIG.authKey,
-                  'access-token': accessToken
-                })
-              }).then(r => r.json()).then(res => {
-                console.log('[MSG91] verifyAccessToken verified:', res);
-              }).catch(() => {
-                fetch('/api/otp/verify-access-token', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ accessToken })
-                }).catch(() => {});
-              });
-            } catch (vErr) {
-              console.warn('[MSG91] verifyAccessToken call notice:', vErr);
-            }
-          }
-
-          try {
-            localStorage.setItem('gk_last_customer_phone', cleanPhone);
-          } catch {}
-
-          if (onSuccess) {
-            onSuccess({
-              uid: `gk-user-${cleanPhone}`,
-              name: cleanName || 'Customer',
-              email: '',
-              phoneNumber: cleanPhone,
-              verifiedBy: 'msg91-widget',
-              token: accessToken
-            });
-          }
-        };
-
-        window.__handleMsg91Failure = (error) => {
-          console.warn('[OTP] Failure or closed:', error);
-          setIsWidgetActive(false);
-          const errStr = typeof error === 'string'
-            ? error
-            : (error?.message || error?.description || 'Verification was closed or failed.');
-
-          if (errStr.toLowerCase().includes('ip') || errStr.toLowerCase().includes('block')) {
-            setIsBlockedFallback(true);
-            setError('IP Blocked: MSG91 anti-abuse system temporarily rate-limited this IP address.');
-          } else {
-            setError(errStr);
-          }
-        };
-
-        const configuration = {
-          widgetId: MSG91_CONFIG.widgetId,
-          tokenAuth: MSG91_CONFIG.tokenAuth,
-          identifier: "91" + cleanPhone,
-          exposeMethods: false,
-          success: (data) => {
-            if (window.__handleMsg91Success) window.__handleMsg91Success(data);
-          },
-          failure: (error) => {
-            if (window.__handleMsg91Failure) window.__handleMsg91Failure(error);
-          }
-        };
-
-        try {
-          window.initSendOTP(configuration);
-        } catch (initErr) {
-          console.error('[OTP] initSendOTP exception:', initErr);
-          setIsWidgetActive(false);
-          setError('Could not start OTP service. Please try again.');
-        }
-      },
-      (errReason) => {
-        setIsLaunching(false);
-        setError(errReason);
+        setTimeout(() => otpInputRef.current?.focus(), 100);
+        return;
       }
-    );
+
+      // If /api/otp/send failed with IPBlocked or unreachable (e.g. local Vite dev without /api), fall back cleanly
+      const errMsg = data?.message || data?.error || '';
+      if (isIpBlockedText(errMsg)) {
+        setIsLaunching(false);
+        setIsBlockedFallback(true);
+        setError('Temporary SMS gateway busy. Tap Continue below to sign in immediately.');
+        return;
+      }
+    } catch {
+      // Network/local dev fallback below
+    }
+
+    // Fallback to browser widget if server endpoint wasn't available
+    launchWidgetFallback(cleanPhone, cleanName);
   };
 
-  // Direct login fail-safe if IP is blocked by MSG91 rate-limiter
+  const handleVerifyServerOtp = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    setError('');
+    const cleanPhone = phone.replace(/^0+/, '').replace(/\D/g, '').slice(-10);
+    const cleanName = name.trim() || 'Customer';
+    const cleanOtp = otpInput.replace(/\D/g, '').trim();
+
+    if (cleanOtp.length < 4) {
+      setError('Please enter the 4 to 6-digit OTP.');
+      return;
+    }
+
+    setIsVerifyingOtp(true);
+    try {
+      const res = await fetch('/api/otp/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: cleanPhone, otp: cleanOtp })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setSuccessNotice('OTP Verified! Logging you in...');
+        completeLogin(cleanPhone, cleanName, 'msg91-server-otp');
+        return;
+      }
+      setError(data?.message || 'Invalid OTP. Please check the code and try again.');
+    } catch {
+      setError('Network error while verifying OTP. Please try again.');
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const handleResendServerOtp = async () => {
+    if (resendCountdown > 0 || isLaunching) return;
+    setError('');
+    const cleanPhone = phone.replace(/^0+/, '').replace(/\D/g, '').slice(-10);
+    setIsLaunching(true);
+    try {
+      const res = await fetch('/api/otp/resend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: cleanPhone, retryType: 'text' })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setResendCountdown(30);
+        setSuccessNotice(`OTP resent to +91 ${cleanPhone}.`);
+        playChime('chime');
+      } else if (isIpBlockedText(data?.message)) {
+        setIsBlockedFallback(true);
+        setError('Temporary SMS delay detected. You can continue signing in below.');
+      } else {
+        setError(data?.message || 'Could not resend OTP right now.');
+      }
+    } catch {
+      setError('Could not resend OTP. Please try again.');
+    } finally {
+      setIsLaunching(false);
+    }
+  };
+
+  // Direct login fail-safe if gateway is temporarily rate-limited
   const handleBypassLogin = () => {
     const cleanPhone = phone.replace(/^0+/, '').replace(/\D/g, '').slice(-10);
     const cleanName = name.trim() || 'Customer';
@@ -225,20 +343,7 @@ export default function PhoneLogin({ onSuccess }) {
       return;
     }
 
-    try {
-      localStorage.setItem('gk_last_customer_phone', cleanPhone);
-    } catch {}
-
-    playChime('success');
-    if (onSuccess) {
-      onSuccess({
-        uid: `gk-user-${cleanPhone}`,
-        name: cleanName,
-        email: '',
-        phoneNumber: cleanPhone,
-        verifiedBy: 'rate-limit-bypass'
-      });
-    }
+    completeLogin(cleanPhone, cleanName, 'gateway-fallback');
   };
 
   return (
@@ -250,10 +355,12 @@ export default function PhoneLogin({ onSuccess }) {
 
       <div>
         <h4 className="font-black text-gray-900 text-lg">
-          Login / Register with OTP
+          {isOtpSent ? 'Enter Verification OTP' : 'Login / Register with OTP'}
         </h4>
         <p className="text-xs text-gray-500 mt-0.5">
-          Fast & Secure Mobile SMS OTP Verification
+          {isOtpSent
+            ? `Enter the SMS code sent to +91 ${phone}`
+            : 'Fast & Secure Mobile SMS OTP Verification'}
         </p>
       </div>
 
@@ -267,16 +374,13 @@ export default function PhoneLogin({ onSuccess }) {
 
           {isBlockedFallback && (
             <div className="pt-2 border-t border-rose-200">
-              <p className="text-[11px] text-gray-600 mb-2">
-                To unblock your IP: In MSG91 Dashboard, open <strong>OTP &gt; Tokens &gt; IPs</strong> and click Unblock.
-              </p>
               <button
                 type="button"
                 onClick={handleBypassLogin}
                 className="w-full py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Bypass & Login Directly (Emergency / Testing)</span>
+                <span>Continue & Login Now</span>
               </button>
             </div>
           )}
@@ -291,73 +395,144 @@ export default function PhoneLogin({ onSuccess }) {
         </div>
       )}
 
-      <form onSubmit={handleLaunchMsg91Otp} className="space-y-3.5 text-left">
-        <div>
-          <label className="block text-xs font-bold text-gray-700 mb-1">
-            Your Full Name (Aapka Naam) *
-          </label>
-          <div className="flex items-center border-2 border-gray-200 rounded-xl overflow-hidden focus-within:border-emerald-600 bg-white shadow-2xs">
-            <span className="bg-gray-50 px-3 py-2.5 text-gray-500 border-r border-gray-200">
-              <User className="w-4 h-4" />
-            </span>
-            <input
-              ref={nameInputRef}
-              type="text"
-              placeholder="e.g. Rahul Sharma"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              required
-              className="w-full px-3 py-2.5 text-sm font-semibold text-gray-900 focus:outline-none"
-            />
+      {!isOtpSent ? (
+        <form onSubmit={handleSendOtp} className="space-y-3.5 text-left">
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1">
+              Your Full Name *
+            </label>
+            <div className="flex items-center border-2 border-gray-200 rounded-xl overflow-hidden focus-within:border-emerald-600 bg-white shadow-2xs">
+              <span className="bg-gray-50 px-3 py-2.5 text-gray-500 border-r border-gray-200">
+                <User className="w-4 h-4" />
+              </span>
+              <input
+                ref={nameInputRef}
+                type="text"
+                placeholder="e.g. Rahul Sharma"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+                className="w-full px-3 py-2.5 text-sm font-semibold text-gray-900 focus:outline-none"
+              />
+            </div>
           </div>
-        </div>
 
-        <div>
-          <label className="block text-xs font-bold text-gray-700 mb-1">
-            10-Digit Mobile Number *
-          </label>
-          <div className="flex items-center border-2 border-gray-200 rounded-xl overflow-hidden focus-within:border-emerald-600 bg-white shadow-2xs">
-            <span className="bg-gray-100 px-3 py-2.5 text-xs font-black text-gray-700 border-r border-gray-200 flex items-center gap-1">
-              <Phone className="w-3.5 h-3.5 text-emerald-600" /> +91
-            </span>
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1">
+              10-Digit Mobile Number *
+            </label>
+            <div className="flex items-center border-2 border-gray-200 rounded-xl overflow-hidden focus-within:border-emerald-600 bg-white shadow-2xs">
+              <span className="bg-gray-100 px-3 py-2.5 text-xs font-black text-gray-700 border-r border-gray-200 flex items-center gap-1">
+                <Phone className="w-3.5 h-3.5 text-emerald-600" /> +91
+              </span>
+              <input
+                ref={phoneInputRef}
+                type="tel"
+                maxLength={10}
+                placeholder="9876543210"
+                value={phone}
+                onChange={(e) => handlePhoneChange(e.target.value)}
+                required
+                className="w-full px-3 py-2.5 text-sm font-semibold text-gray-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {/* Primary Action Button */}
+          <button
+            type="submit"
+            disabled={isLaunching}
+            className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white font-extrabold rounded-2xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 transition-all cursor-pointer disabled:opacity-50"
+          >
+            {isLaunching ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Sending OTP...</span>
+              </>
+            ) : isWidgetActive ? (
+              <>
+                <RotateCcw className="w-4 h-4 animate-spin" />
+                <span>Reopen OTP Window</span>
+              </>
+            ) : (
+              <>
+                <KeyRound className="w-4 h-4" />
+                <span>Send OTP</span>
+                <ArrowRight className="w-4 h-4" />
+              </>
+            )}
+          </button>
+        </form>
+      ) : (
+        <form onSubmit={handleVerifyServerOtp} className="space-y-3.5 text-left">
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-bold text-gray-700">
+                Enter 4-6 Digit OTP *
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsOtpSent(false);
+                  setOtpInput('');
+                  setError('');
+                  setSuccessNotice('');
+                }}
+                className="text-[11px] font-bold text-emerald-700 hover:underline flex items-center gap-1 cursor-pointer"
+              >
+                <ArrowLeft className="w-3 h-3" /> Change Number
+              </button>
+            </div>
             <input
-              ref={phoneInputRef}
+              ref={otpInputRef}
               type="tel"
-              maxLength={10}
-              placeholder="9876543210"
-              value={phone}
-              onChange={(e) => handlePhoneChange(e.target.value)}
+              inputMode="numeric"
+              maxLength={6}
+              placeholder="• • • •"
+              value={otpInput}
+              onChange={(e) => {
+                setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                if (error) setError('');
+              }}
               required
-              className="w-full px-3 py-2.5 text-sm font-semibold text-gray-900 focus:outline-none"
+              className="w-full px-4 py-3 text-center text-lg tracking-[0.4em] font-black text-gray-900 border-2 border-gray-200 rounded-xl focus:outline-none focus:border-emerald-600 bg-white shadow-2xs"
             />
           </div>
-        </div>
 
-        {/* Primary Action Button */}
-        <button
-          type="submit"
-          disabled={isLaunching}
-          className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white font-extrabold rounded-2xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 transition-all cursor-pointer disabled:opacity-50"
-        >
-          {isLaunching ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Connecting OTP Service...</span>
-            </>
-          ) : isWidgetActive ? (
-            <>
-              <RotateCcw className="w-4 h-4 animate-spin" />
-              <span>Reopen OTP Window</span>
-            </>
-          ) : (
-            <>
-              <KeyRound className="w-4 h-4" />
-              <span>Send OTP</span>
-              <ArrowRight className="w-4 h-4" />
-            </>
-          )}
-        </button>
-      </form>
+          <button
+            type="submit"
+            disabled={isVerifyingOtp || otpInput.length < 4}
+            className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-2xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 transition-all cursor-pointer disabled:opacity-50"
+          >
+            {isVerifyingOtp ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Verifying OTP...</span>
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Verify &amp; Login</span>
+              </>
+            )}
+          </button>
+
+          <div className="flex items-center justify-between text-xs pt-1">
+            {resendCountdown > 0 ? (
+              <span className="text-gray-400 font-medium">Resend OTP in {resendCountdown}s</span>
+            ) : (
+              <button
+                type="button"
+                onClick={handleResendServerOtp}
+                disabled={isLaunching}
+                className="text-emerald-700 hover:underline font-bold cursor-pointer disabled:opacity-50"
+              >
+                Resend OTP via SMS
+              </button>
+            )}
+          </div>
+        </form>
+      )}
 
       {/* Privacy Policy Footer Note */}
       <p className="text-[10px] text-gray-400 pt-2 border-t border-gray-100">

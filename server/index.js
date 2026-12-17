@@ -192,9 +192,9 @@ export function checkAdminAuth(req, res, next) {
 }
 
 // MSG91 Customer OTP Authentication Endpoints
-const MSG91_AUTH_KEY = process.env.MSG91_AUTH_KEY || '587557TQWDRAWc6aec439fP1';
+const MSG91_AUTH_KEY = process.env.MSG91_AUTH_KEY || '584348AF6eaeRX6adcbb2fP1';
 const MSG91_TEMPLATE_ID = process.env.MSG91_TEMPLATE_ID || '6adcb8421850695632091de3';
-const MSG91_WIDGET_ID = process.env.MSG91_WIDGET_ID || '366b65685947363636393032';
+const MSG91_WIDGET_ID = process.env.MSG91_WIDGET_ID || '366a786e7935393635333037';
 
 app.post('/api/otp/verify-access-token', async (req, res) => {
   const { accessToken } = req.body;
@@ -223,37 +223,95 @@ app.post('/api/otp/verify-access-token', async (req, res) => {
 });
 
 app.post('/api/otp/send', async (req, res) => {
-  const { phone, otp } = req.body;
+  const { phone, templateId } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
   if (cleanPhone.length !== 10) {
-    return res.status(400).json({ error: 'Valid 10-digit mobile number required' });
+    return res.status(400).json({ success: false, error: 'Valid 10-digit mobile number required' });
   }
 
-  const code = otp || Math.floor(1000 + Math.random() * 9000).toString();
-  const url = `https://control.msg91.com/api/v5/otp?template_id=${MSG91_TEMPLATE_ID}&mobile=91${cleanPhone}&authkey=${MSG91_AUTH_KEY}&otp=${code}`;
+  const effectiveTemplateId = (templateId && String(templateId).trim()) || MSG91_TEMPLATE_ID;
+  const url = `https://control.msg91.com/api/v5/otp?template_id=${encodeURIComponent(effectiveTemplateId)}&mobile=91${cleanPhone}&otp_length=4&otp_expiry=10`;
   try {
-    const apiRes = await fetch(url, { method: 'GET' });
-    const data = await apiRes.json();
-    return res.json({ success: true, ...data, otp: code });
+    const apiRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        authkey: MSG91_AUTH_KEY
+      },
+      body: JSON.stringify({})
+    });
+    const data = await apiRes.json().catch(() => ({}));
+    const isSuccess = apiRes.ok && String(data?.type || '').toLowerCase() === 'success';
+    return res.status(isSuccess ? 200 : 400).json({
+      success: isSuccess,
+      ...data,
+      message: isSuccess ? `OTP sent successfully to +91 ${cleanPhone}` : (data?.message || 'Could not send OTP')
+    });
   } catch (err) {
     console.error('MSG91 send error:', err);
-    return res.status(500).json({ error: 'Failed to send OTP via MSG91' });
+    return res.status(500).json({ success: false, error: 'Failed to send OTP via MSG91' });
   }
 });
 
 app.post('/api/otp/verify', async (req, res) => {
-  const { phone, otp } = req.body;
+  const { phone, otp } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
-  const cleanOtp = String(otp || '').trim();
+  const cleanOtp = String(otp || '').replace(/\D/g, '').trim();
 
-  const url = `https://control.msg91.com/api/v5/otp/verify?otp=${cleanOtp}&mobile=91${cleanPhone}&authkey=${MSG91_AUTH_KEY}`;
+  if (cleanPhone.length !== 10 || cleanOtp.length < 4) {
+    return res.status(400).json({ success: false, error: 'Valid mobile number and OTP required' });
+  }
+
+  const url = `https://control.msg91.com/api/v5/otp/verify?otp=${encodeURIComponent(cleanOtp)}&mobile=91${cleanPhone}`;
   try {
-    const apiRes = await fetch(url, { method: 'GET' });
-    const data = await apiRes.json();
-    return res.json(data);
+    const apiRes = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        authkey: MSG91_AUTH_KEY
+      }
+    });
+    const data = await apiRes.json().catch(() => ({}));
+    const isSuccess = apiRes.ok && String(data?.type || '').toLowerCase() === 'success';
+    return res.status(isSuccess ? 200 : 400).json({
+      success: isSuccess,
+      ...data,
+      message: isSuccess ? 'OTP verified successfully' : (data?.message || 'Invalid OTP')
+    });
   } catch (err) {
     console.error('MSG91 verify error:', err);
-    return res.status(500).json({ error: 'Failed to verify OTP' });
+    return res.status(500).json({ success: false, error: 'Failed to verify OTP' });
+  }
+});
+
+app.post('/api/otp/resend', async (req, res) => {
+  const { phone, retryType = 'text' } = req.body || {};
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+  if (cleanPhone.length !== 10) {
+    return res.status(400).json({ success: false, error: 'Valid 10-digit mobile number required' });
+  }
+
+  const mode = retryType === 'voice' ? 'voice' : 'text';
+  const url = `https://control.msg91.com/api/v5/otp/retry?retrytype=${mode}&mobile=91${cleanPhone}&authkey=${encodeURIComponent(MSG91_AUTH_KEY)}`;
+  try {
+    const apiRes = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        authkey: MSG91_AUTH_KEY
+      }
+    });
+    const data = await apiRes.json().catch(() => ({}));
+    const isSuccess = apiRes.ok && String(data?.type || '').toLowerCase() === 'success';
+    return res.status(isSuccess ? 200 : 400).json({
+      success: isSuccess,
+      ...data,
+      message: isSuccess ? `OTP resent successfully to +91 ${cleanPhone}` : (data?.message || 'Could not resend OTP')
+    });
+  } catch (err) {
+    console.error('MSG91 resend error:', err);
+    return res.status(500).json({ success: false, error: 'Failed to resend OTP' });
   }
 });
 
